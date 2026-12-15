@@ -89,9 +89,21 @@ jobs:
       checks: read
       statuses: read
     steps:
+      - name: Detect GitHub App credentials
+        id: auth-mode
+        env:
+          APP_ID: ${{ secrets.merge_queue_app_id }}
+          APP_KEY: ${{ secrets.merge_queue_app_private_key }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "use_app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_app=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Mint GitHub App token
         id: app-token
-        if: ${{ secrets.merge_queue_app_id != '' && secrets.merge_queue_app_private_key != '' }}
+        if: steps.auth-mode.outputs.use_app == 'true'
         uses: actions/create-github-app-token@main
         with:
           app-id: ${{ secrets.merge_queue_app_id }}
@@ -127,9 +139,21 @@ jobs:
       checks: read
       statuses: read
     steps:
+      - name: Detect GitHub App credentials
+        id: auth-mode
+        env:
+          APP_ID: ${{ secrets.merge_queue_app_id }}
+          APP_KEY: ${{ secrets.merge_queue_app_private_key }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "use_app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_app=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Mint GitHub App token
         id: app-token
-        if: ${{ secrets.merge_queue_app_id != '' && secrets.merge_queue_app_private_key != '' }}
+        if: steps.auth-mode.outputs.use_app == 'true'
         uses: actions/create-github-app-token@main
         with:
           app-id: ${{ secrets.merge_queue_app_id }}
@@ -173,9 +197,21 @@ jobs:
       checks: read
       statuses: read
     steps:
+      - name: Detect GitHub App credentials
+        id: auth-mode
+        env:
+          APP_ID: ${{ secrets.merge_queue_app_id }}
+          APP_KEY: ${{ secrets.merge_queue_app_private_key }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "use_app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_app=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Mint GitHub App token
         id: app-token
-        if: ${{ secrets.merge_queue_app_id != '' && secrets.merge_queue_app_private_key != '' }}
+        if: steps.auth-mode.outputs.use_app == 'true'
         uses: actions/create-github-app-token@main
         with:
           app-id: ${{ secrets.merge_queue_app_id }}
@@ -213,9 +249,21 @@ jobs:
       checks: read
       statuses: read
     steps:
+      - name: Detect GitHub App credentials
+        id: auth-mode
+        env:
+          APP_ID: ${{ secrets.merge_queue_app_id }}
+          APP_KEY: ${{ secrets.merge_queue_app_private_key }}
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "use_app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_app=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Mint GitHub App token
         id: app-token
-        if: ${{ secrets.merge_queue_app_id != '' && secrets.merge_queue_app_private_key != '' }}
+        if: steps.auth-mode.outputs.use_app == 'true'
         uses: actions/create-github-app-token@main
         with:
           app-id: ${{ secrets.merge_queue_app_id }}
