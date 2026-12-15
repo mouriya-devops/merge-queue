@@ -1,0 +1,96 @@
+# merge-queue
+
+Stateless, rebase-based GitHub Actions merge queue with `patch-id` / zero-context (`u0`) conservation guard, adapted from [howdycom/merge-queue](https://github.com/howdycom/merge-queue) (MIT).
+
+## Design
+
+- **True `git rebase` + `git push --force-with-lease`**: Replaces GitHub's merge-commit `update-branch` endpoint. Before rebasing, disarms auto-merge so GitHub can never merge an outdated head.
+- **`patch-id` / `u0` conservation guard**: Computes canonical `patch-id` and zero-context (`u0`) `patch-id` before and after rebase (matching `tally`'s `gh-contract` algorithm). If `verify_patch_id` is enabled (default `true`) and both `patch-id` and `u0` diverge, refuses to push and evicts the PR for re-verification/re-capture.
+- **Zero state branch / zero `state.json`**: All coordination state is read directly from GitHub:
+  - In-flight PR: open PR targeting `target_branch` carrying `processing_label` (strongly-consistent REST issues query).
+  - Watched SHA: live `headRefOid`.
+  - Stale clock: `max(latest processing_label timeline event, head commit committedDate)`.
+  - Cancelled-check rerun budget: authoritative `run_attempt` from `repos/{repo}/actions/runs?head_sha=<sha>`.
+- **Deterministic FIFO**: Ready PRs are ordered by latest `ready_label` timestamp (fallback `createdAt`, tie-break PR number).
+- **Check evaluation**: Evaluates all CheckRuns and StatusContexts on `headRefOid` via GraphQL `statusCheckRollup.contexts` (using `github.token`), ignoring names matching `ignore_check_prefixes` (default `evidence/`).
+- **Machine-readable eviction marker**: Eviction comments prepend `<!-- merge-queue:evicted head=<headRefOid> reason=<conflict|patch_changed|checks_failed|checks_cancelled|stale|fork_pr|review_blocked|update_failed> -->` so downstream automation can distinguish unchanged evictions from PRs updated with a fix commit.
+- **Zero runtime dependencies**: Runs straight from `.ts` source via Node 22+ native type stripping.
+
+## Caller Workflow Example
+
+Add `.github/workflows/merge-queue.yml` to a repository:
+
+```yaml
+name: Merge Queue
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [labeled, unlabeled, closed, synchronize]
+  workflow_run:
+    workflows: [PR Check]
+    types: [completed]
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+  checks: read
+  statuses: read
+
+jobs:
+  merge-queue:
+    uses: mouriya-devops/merge-queue/.github/workflows/merge-queue.yml@main
+    with:
+      target_branch: main
+      merge_method: squash
+    secrets:
+      merge_queue_app_id: ${{ secrets.MERGE_QUEUE_APP_ID }}
+      merge_queue_app_private_key: ${{ secrets.MERGE_QUEUE_APP_PRIVATE_KEY }}
+      # Or use a PAT fallback instead of a GitHub App:
+      # merge_queue_token: ${{ secrets.MERGE_QUEUE_TOKEN }}
+```
+
+> Filter `workflow_run.workflows` to your primary CI workflow(s) (e.g. `[PR Check]`) rather than forwarding every workflow completion; the `schedule` watchdog handles missed or slow events.
+
+## Prerequisites
+
+1. **Repository Auto-Merge enabled** (`Settings -> General -> Allow auto-merge`).
+2. **Branch Protection / Ruleset on `target_branch`**:
+   - Require branches to be up to date before merging (`strict: true`).
+   - Configure required status checks (e.g. `test`).
+3. **GitHub App (recommended) or PAT**:
+   - Grant the App `Contents: Read & write`, `Pull requests: Read & write`, and `Issues: Read & write` on target repositories, and pass `merge_queue_app_id` + `merge_queue_app_private_key` (or `merge_queue_token`).
+   - Using default `GITHUB_TOKEN` works in `dry_run: true`, but live pushes and auto-merges performed by `GITHUB_TOKEN` do not trigger downstream GitHub Actions workflows.
+4. **Labels**: Create `merge-queue: ready`, `merge-queue: processing`, and `merge-queue: action-required` (or customize via inputs).
+
+## Inputs (`workflow_call`)
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `target_branch` | `main` | Target branch for queued PRs (required in composite action). |
+| `merge_method` | `squash` | `squash`, `merge`, or `rebase` passed to `gh pr merge --auto`. |
+| `ready_label` | `merge-queue: ready` | Label placing a PR into the queue. |
+| `processing_label` | `merge-queue: processing` | System label marking the single in-flight PR. |
+| `requires_action_label` | `merge-queue: action-required` | System label applied on eviction. |
+| `block_labels` | `dont merge,do not merge` | Hold labels that pause/skip a PR and disarm auto-merge. |
+| `require_review` | `false` | When `true`, skip `REVIEW_REQUIRED` and evict `CHANGES_REQUESTED`. |
+| `verify_patch_id` | `true` | Evict instead of pushing if rebase alters both `patch-id` and `u0`. |
+| `ignore_check_prefixes` | `evidence/` | Check/status name prefixes excluded from check evaluation. |
+| `stale_after_minutes` | `90` | Watchdog stale threshold in minutes. |
+| `max_check_reruns` | `2` | Max automatic re-runs of cancelled runs per SHA (up to `max + 1` total attempts). |
+| `dry_run` | `false` | Log intended mutations without mutating GitHub or pushing git refs. |
+| `runs_on` | `ubuntu-24.04` | Runner label for reusable workflow jobs. |
+
+## Development
+
+```bash
+npm ci
+npm run typecheck
+npm test
+```

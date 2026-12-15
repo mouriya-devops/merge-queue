@@ -1,0 +1,175 @@
+name: 'Merge Queue'
+description: >
+  Stateless, rebase-based GitHub merge-queue state machine with patch-id / u0
+  conservation guard. Runs one step: dequeue | check-completion | cleanup | watchdog.
+inputs:
+  command:
+    description: 'One of: dequeue | check-completion | cleanup | watchdog'
+    required: true
+  token:
+    description: >
+      Token used for git fetch/push, labels, comments, and auto-merge. Pass a
+      GitHub App installation token or PAT so force-pushes and auto-merges
+      trigger GitHub Actions workflows. Falls back to github.token (with a live
+      warning).
+    required: true
+  target_branch:
+    description: 'Branch PRs are queued to merge into (e.g. main).'
+    required: true
+  merge_method:
+    description: 'Passed to `gh pr merge --auto`: squash | merge | rebase.'
+    required: false
+    default: 'squash'
+  ready_label:
+    description: 'Label marking a PR ready to enter the queue.'
+    required: false
+    default: 'merge-queue: ready'
+  processing_label:
+    description: 'System-owned label marking the single PR currently in flight.'
+    required: false
+    default: 'merge-queue: processing'
+  requires_action_label:
+    description: 'System-owned label applied when a PR is evicted from the queue.'
+    required: false
+    default: 'merge-queue: action-required'
+  block_labels:
+    description: >
+      Comma- or newline-separated labels that hold a PR out of the queue even
+      when it carries ready_label (case-insensitive).
+    required: false
+    default: 'dont merge,do not merge'
+  require_review:
+    description: >
+      When true, skips REVIEW_REQUIRED PRs and evicts CHANGES_REQUESTED PRs.
+      When false (default), reviewDecision is not enforced by the queue.
+    required: false
+    default: 'false'
+  verify_patch_id:
+    description: >
+      When true (default), refuses to push a rebase if both full patch-id and
+      zero-context (u0) patch-id changed, evicting the PR for re-verification.
+    required: false
+    default: 'true'
+  ignore_check_prefixes:
+    description: >
+      Comma- or newline-separated check/status name prefixes ignored during
+      check evaluation (default: evidence/).
+    required: false
+    default: 'evidence/'
+  stale_after_minutes:
+    description: >
+      Watchdog budget in minutes since max(processing_label time, head commit
+      committedDate) before soft-requeueing pending checks or evicting stuck PRs.
+    required: false
+    default: '90'
+  max_check_reruns:
+    description: >
+      Maximum automatic re-runs of cancelled workflow runs per commit SHA
+      (uses authoritative Actions run_attempt; default 2 => up to 3 total attempts).
+    required: false
+    default: '2'
+  event_pr_number:
+    description: 'For cleanup: github.event.pull_request.number.'
+    required: false
+    default: ''
+  event_action:
+    description: 'For cleanup: github.event.action.'
+    required: false
+    default: ''
+  dry_run:
+    description: 'Log intended mutations instead of executing them.'
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node.js
+      uses: actions/setup-node@main
+      with:
+        node-version: '22'
+
+    - name: Ensure GitHub CLI >= 2.48.0
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+
+        current_version() {
+          if ! command -v gh >/dev/null 2>&1; then
+            echo 'none'
+            return
+          fi
+          gh --version 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo 'none'
+        }
+
+        version_ge() {
+          printf '%s\n%s\n' "$1" "$2" | sort -V | head -1 | grep -qx "$2"
+        }
+
+        MIN_GH_VERSION='2.48.0'
+        BEFORE="$(current_version)"
+        if [[ "$BEFORE" != 'none' ]] && version_ge "$BEFORE" "$MIN_GH_VERSION"; then
+          echo "Runner gh ${BEFORE} >= ${MIN_GH_VERSION}; ready."
+          exit 0
+        fi
+
+        OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+        case "$(uname -m)" in
+          x86_64|amd64) ARCH=amd64 ;;
+          aarch64|arm64) ARCH=arm64 ;;
+          *)
+            echo "::error::Unsupported architecture for gh install: $(uname -m)"
+            exit 1
+            ;;
+        esac
+        case "$OS" in
+          linux)  OS_LABEL=linux ;;
+          darwin) OS_LABEL=macOS ;;
+          *)
+            echo "::error::Unsupported OS for gh install: $OS"
+            exit 1
+            ;;
+        esac
+
+        LATEST_TAG="$(curl -fsSL --retry 3 --retry-delay 2 https://api.github.com/repos/cli/cli/releases/latest \
+          | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1 || true)"
+        if [[ -z "$LATEST_TAG" ]]; then
+          echo "::error::Could not resolve latest gh release and runner gh (${BEFORE}) < ${MIN_GH_VERSION}."
+          exit 1
+        fi
+        VERSION="${LATEST_TAG#v}"
+        ASSET="gh_${VERSION}_${OS_LABEL}_${ARCH}.tar.gz"
+        URL="https://github.com/cli/cli/releases/download/${LATEST_TAG}/${ASSET}"
+        DEST="${RUNNER_TEMP:-/tmp}/gh-install"
+        rm -rf "$DEST"
+        mkdir -p "$DEST"
+        curl -fL --retry 5 --retry-delay 2 --connect-timeout 15 -o "${DEST}/${ASSET}" "$URL"
+        tar -xzf "${DEST}/${ASSET}" -C "$DEST"
+        BIN_DIR="${DEST}/gh_${VERSION}_${OS_LABEL}_${ARCH}/bin"
+        echo "${BIN_DIR}" >> "$GITHUB_PATH"
+        "${BIN_DIR}/gh" --version
+
+    - name: Run merge-queue command
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        MQ_GITHUB_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        MQ_COMMAND: ${{ inputs.command }}
+        MQ_TARGET_BRANCH: ${{ inputs.target_branch }}
+        MQ_MERGE_METHOD: ${{ inputs.merge_method }}
+        MQ_READY_LABEL: ${{ inputs.ready_label }}
+        MQ_PROCESSING_LABEL: ${{ inputs.processing_label }}
+        MQ_REQUIRES_ACTION_LABEL: ${{ inputs.requires_action_label }}
+        MQ_BLOCK_LABELS: ${{ inputs.block_labels }}
+        MQ_REQUIRE_REVIEW: ${{ inputs.require_review }}
+        MQ_VERIFY_PATCH_ID: ${{ inputs.verify_patch_id }}
+        MQ_IGNORE_CHECK_PREFIXES: ${{ inputs.ignore_check_prefixes }}
+        MQ_STALE_AFTER_MINUTES: ${{ inputs.stale_after_minutes }}
+        MQ_MAX_CHECK_RERUNS: ${{ inputs.max_check_reruns }}
+        MQ_EVENT_PR_NUMBER: ${{ inputs.event_pr_number }}
+        MQ_EVENT_ACTION: ${{ inputs.event_action }}
+        MQ_DRY_RUN: ${{ inputs.dry_run }}
+      run: node "${{ github.action_path }}/queue.ts"

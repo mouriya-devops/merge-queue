@@ -1,0 +1,233 @@
+name: Merge Queue (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      target_branch:
+        description: 'Branch PRs are queued to merge into.'
+        required: false
+        type: string
+        default: 'main'
+      merge_method:
+        description: 'Passed to `gh pr merge --auto`: squash | merge | rebase.'
+        type: string
+        default: 'squash'
+      ready_label:
+        description: 'Label marking a PR ready to enter the queue.'
+        type: string
+        default: 'merge-queue: ready'
+      processing_label:
+        description: 'System-owned label marking the in-flight PR.'
+        type: string
+        default: 'merge-queue: processing'
+      requires_action_label:
+        description: 'System-owned label applied when a PR is evicted.'
+        type: string
+        default: 'merge-queue: action-required'
+      block_labels:
+        description: 'Comma- or newline-separated hold labels (case-insensitive).'
+        type: string
+        default: 'dont merge,do not merge'
+      require_review:
+        description: 'Enforce reviewDecision (skip REVIEW_REQUIRED, evict CHANGES_REQUESTED).'
+        type: boolean
+        default: false
+      verify_patch_id:
+        description: 'Refuse push and evict if rebase changes zero-context (u0) patch-id.'
+        type: boolean
+        default: true
+      ignore_check_prefixes:
+        description: 'Comma- or newline-separated check/status name prefixes to ignore.'
+        type: string
+        default: 'evidence/'
+      stale_after_minutes:
+        description: 'Watchdog timeout in minutes before soft-requeueing pending checks or evicting.'
+        type: number
+        default: 90
+      max_check_reruns:
+        description: 'Maximum automatic re-runs of cancelled workflow runs per SHA.'
+        type: number
+        default: 2
+      dry_run:
+        description: 'Log intended mutations instead of executing them.'
+        type: boolean
+        default: false
+      runs_on:
+        description: 'Runner label for merge-queue jobs.'
+        type: string
+        default: 'ubuntu-24.04'
+    secrets:
+      merge_queue_token:
+        description: 'Optional PAT fallback when GitHub App credentials are not provided.'
+        required: false
+      merge_queue_app_id:
+        description: 'Optional GitHub App ID for minting an installation token.'
+        required: false
+      merge_queue_app_private_key:
+        description: 'Optional GitHub App private key paired with merge_queue_app_id.'
+        required: false
+
+concurrency:
+  group: merge-queue-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  dequeue:
+    if: >
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == inputs.ready_label)
+    runs-on: ${{ inputs.runs_on }}
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      checks: read
+      statuses: read
+    steps:
+      - name: Mint GitHub App token
+        id: app-token
+        if: ${{ secrets.merge_queue_app_id != '' && secrets.merge_queue_app_private_key != '' }}
+        uses: actions/create-github-app-token@main
+        with:
+          app-id: ${{ secrets.merge_queue_app_id }}
+          private-key: ${{ secrets.merge_queue_app_private_key }}
+
+      - name: Dequeue next PR
+        uses: mouriya-devops/merge-queue/actions/merge-queue@main
+        with:
+          command: dequeue
+          token: ${{ steps.app-token.outputs.token || secrets.merge_queue_token || github.token }}
+          target_branch: ${{ inputs.target_branch }}
+          merge_method: ${{ inputs.merge_method }}
+          ready_label: ${{ inputs.ready_label }}
+          processing_label: ${{ inputs.processing_label }}
+          requires_action_label: ${{ inputs.requires_action_label }}
+          block_labels: ${{ inputs.block_labels }}
+          require_review: ${{ inputs.require_review }}
+          verify_patch_id: ${{ inputs.verify_patch_id }}
+          ignore_check_prefixes: ${{ inputs.ignore_check_prefixes }}
+          stale_after_minutes: ${{ inputs.stale_after_minutes }}
+          max_check_reruns: ${{ inputs.max_check_reruns }}
+          dry_run: ${{ inputs.dry_run }}
+
+  check-completion:
+    if: github.event_name == 'workflow_run'
+    runs-on: ${{ inputs.runs_on }}
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      checks: read
+      statuses: read
+    steps:
+      - name: Mint GitHub App token
+        id: app-token
+        if: ${{ secrets.merge_queue_app_id != '' && secrets.merge_queue_app_private_key != '' }}
+        uses: actions/create-github-app-token@main
+        with:
+          app-id: ${{ secrets.merge_queue_app_id }}
+          private-key: ${{ secrets.merge_queue_app_private_key }}
+
+      - name: Check in-flight PR completion
+        uses: mouriya-devops/merge-queue/actions/merge-queue@main
+        with:
+          command: check-completion
+          token: ${{ steps.app-token.outputs.token || secrets.merge_queue_token || github.token }}
+          target_branch: ${{ inputs.target_branch }}
+          merge_method: ${{ inputs.merge_method }}
+          ready_label: ${{ inputs.ready_label }}
+          processing_label: ${{ inputs.processing_label }}
+          requires_action_label: ${{ inputs.requires_action_label }}
+          block_labels: ${{ inputs.block_labels }}
+          require_review: ${{ inputs.require_review }}
+          verify_patch_id: ${{ inputs.verify_patch_id }}
+          ignore_check_prefixes: ${{ inputs.ignore_check_prefixes }}
+          stale_after_minutes: ${{ inputs.stale_after_minutes }}
+          max_check_reruns: ${{ inputs.max_check_reruns }}
+          dry_run: ${{ inputs.dry_run }}
+
+  cleanup:
+    if: >
+      github.event_name == 'pull_request' &&
+      contains(github.event.pull_request.labels.*.name, inputs.processing_label) &&
+      (
+        github.event.action == 'closed' ||
+        github.event.action == 'synchronize' ||
+        (github.event.action == 'unlabeled' && github.event.label.name == inputs.ready_label) ||
+        (github.event.action == 'labeled' && github.event.label.name != inputs.ready_label)
+      )
+    runs-on: ${{ inputs.runs_on }}
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      checks: read
+      statuses: read
+    steps:
+      - name: Mint GitHub App token
+        id: app-token
+        if: ${{ secrets.merge_queue_app_id != '' && secrets.merge_queue_app_private_key != '' }}
+        uses: actions/create-github-app-token@main
+        with:
+          app-id: ${{ secrets.merge_queue_app_id }}
+          private-key: ${{ secrets.merge_queue_app_private_key }}
+
+      - name: Handle in-flight PR lifecycle event
+        uses: mouriya-devops/merge-queue/actions/merge-queue@main
+        with:
+          command: cleanup
+          token: ${{ steps.app-token.outputs.token || secrets.merge_queue_token || github.token }}
+          target_branch: ${{ inputs.target_branch }}
+          merge_method: ${{ inputs.merge_method }}
+          ready_label: ${{ inputs.ready_label }}
+          processing_label: ${{ inputs.processing_label }}
+          requires_action_label: ${{ inputs.requires_action_label }}
+          block_labels: ${{ inputs.block_labels }}
+          require_review: ${{ inputs.require_review }}
+          verify_patch_id: ${{ inputs.verify_patch_id }}
+          ignore_check_prefixes: ${{ inputs.ignore_check_prefixes }}
+          stale_after_minutes: ${{ inputs.stale_after_minutes }}
+          max_check_reruns: ${{ inputs.max_check_reruns }}
+          event_pr_number: ${{ github.event.pull_request.number }}
+          event_action: ${{ github.event.action }}
+          dry_run: ${{ inputs.dry_run }}
+
+  watchdog:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ inputs.runs_on }}
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+      checks: read
+      statuses: read
+    steps:
+      - name: Mint GitHub App token
+        id: app-token
+        if: ${{ secrets.merge_queue_app_id != '' && secrets.merge_queue_app_private_key != '' }}
+        uses: actions/create-github-app-token@main
+        with:
+          app-id: ${{ secrets.merge_queue_app_id }}
+          private-key: ${{ secrets.merge_queue_app_private_key }}
+
+      - name: Maintain in-flight PR / soft-requeue / evict / idle dequeue
+        uses: mouriya-devops/merge-queue/actions/merge-queue@main
+        with:
+          command: watchdog
+          token: ${{ steps.app-token.outputs.token || secrets.merge_queue_token || github.token }}
+          target_branch: ${{ inputs.target_branch }}
+          merge_method: ${{ inputs.merge_method }}
+          ready_label: ${{ inputs.ready_label }}
+          processing_label: ${{ inputs.processing_label }}
+          requires_action_label: ${{ inputs.requires_action_label }}
+          block_labels: ${{ inputs.block_labels }}
+          require_review: ${{ inputs.require_review }}
+          verify_patch_id: ${{ inputs.verify_patch_id }}
+          ignore_check_prefixes: ${{ inputs.ignore_check_prefixes }}
+          stale_after_minutes: ${{ inputs.stale_after_minutes }}
+          max_check_reruns: ${{ inputs.max_check_reruns }}
+          dry_run: ${{ inputs.dry_run }}
