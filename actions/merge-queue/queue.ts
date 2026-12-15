@@ -463,13 +463,60 @@ function comment(prNumber: PrNumber, body: string): void {
   gh(['pr', 'comment', String(prNumber), '--body', body])
 }
 
-function enableAutoMerge(prNumber: PrNumber): void {
+function enableAutoMerge(
+  prNumber: PrNumber,
+  headRefOid: string,
+  existingRollup?: CommitRollup | null,
+): 'armed' | 'merged' | 'failed' {
   logAction(`enable auto-merge (--${MERGE_METHOD}) on PR #${prNumber}`)
-  if (DRY_RUN) return
+  if (DRY_RUN) return 'armed'
   try {
     gh(['pr', 'merge', String(prNumber), '--auto', `--${MERGE_METHOD}`])
+    return 'armed'
   } catch (err) {
-    log(`Warning: could not enable auto-merge on PR #${prNumber}: ${errorText(err).split('\n')[0]}`)
+    const message = errorText(err)
+    if (/clean status|already mergeable/i.test(message)) {
+      let rollup: CommitRollup | null = existingRollup ?? null
+      if (!rollup) {
+        try {
+          rollup = readCommitRollup(headRefOid)
+        } catch (rollupErr) {
+          log(
+            `Warning: PR #${prNumber} reported clean status on --auto, but could not verify checks for direct merge: ${errorText(rollupErr).split('\n')[0]}`,
+          )
+          return 'failed'
+        }
+      }
+      const blockers = rollup.checks.filter(
+        (c) => c.bucket === 'fail' || c.bucket === 'cancelled' || c.bucket === 'pending',
+      )
+      if (blockers.length > 0) {
+        log(
+          `Refusing direct merge fallback on PR #${prNumber} (${headRefOid.slice(0, 7)}): non-passing check(s) present (${blockers.map((c) => `${c.name}:${c.bucket}`).join(', ')}).`,
+        )
+        return 'failed'
+      }
+      log(
+        `PR #${prNumber} is already in clean status with zero failing/cancelled/pending checks; merging directly (--${MERGE_METHOD} --delete-branch --match-head-commit ${headRefOid}).`,
+      )
+      try {
+        gh([
+          'pr',
+          'merge',
+          String(prNumber),
+          `--${MERGE_METHOD}`,
+          '--delete-branch',
+          '--match-head-commit',
+          headRefOid,
+        ])
+        return 'merged'
+      } catch (mergeErr) {
+        log(`Warning: direct merge fallback failed on PR #${prNumber}: ${errorText(mergeErr).split('\n')[0]}`)
+        return 'failed'
+      }
+    }
+    log(`Warning: could not enable auto-merge on PR #${prNumber}: ${message.split('\n')[0]}`)
+    return 'failed'
   }
 }
 
@@ -785,7 +832,7 @@ async function syncBranchAndWatch(
   prNumber: PrNumber,
   snap: PrSnapshot,
   depth = 0,
-): Promise<'acted' | 'waiting' | 'evicted' | 'released'> {
+): Promise<'acted' | 'waiting' | 'evicted' | 'released' | 'merged'> {
   if (isForkPr(snap)) {
     const headDesc =
       snap.headRepository && snap.headRepositoryOwner
@@ -802,17 +849,22 @@ async function syncBranchAndWatch(
     return 'evicted'
   }
 
-  // Always disarm auto-merge before rebasing so GitHub can never merge an outdated head.
-  if (snap.autoMergeRequest) {
+  let autoMergeDisarmed = false
+  // Disarm auto-merge upfront whenever GitHub already flags BEHIND.
+  if (snap.autoMergeRequest && snap.mergeStateStatus === 'BEHIND') {
     if (!disableAutoMerge(prNumber)) {
       log(`Could not disable auto-merge on PR #${prNumber} before rebasing. Keeping claim so the next pass retries.`)
       return 'waiting'
     }
+    autoMergeDisarmed = true
   }
 
   if (DRY_RUN) {
+    if (snap.autoMergeRequest && !autoMergeDisarmed) {
+      disableAutoMerge(prNumber)
+    }
     logAction(`rebase PR #${prNumber} (${snap.headRefName}) onto ${TARGET_BRANCH} and force-with-lease push`)
-    enableAutoMerge(prNumber)
+    enableAutoMerge(prNumber, snap.headRefOid)
     return 'acted'
   }
 
@@ -854,8 +906,27 @@ async function syncBranchAndWatch(
         )
         return 'evicted'
       }
-      enableAutoMerge(prNumber)
+      if (!snap.autoMergeRequest || autoMergeDisarmed) {
+        const armRes = enableAutoMerge(prNumber, oldHead)
+        if (armRes === 'merged') {
+          removeLabel(prNumber, PROCESSING_LABEL)
+          await dequeue(depth + 1, String(prNumber))
+          return 'merged'
+        }
+        if (armRes === 'armed') {
+          snap.autoMergeRequest = { enabledBy: 'queue' }
+        }
+      }
       return 'waiting'
+    }
+
+    // Disarm auto-merge before rebasing if not already disarmed above.
+    if (snap.autoMergeRequest && !autoMergeDisarmed) {
+      if (!disableAutoMerge(prNumber)) {
+        log(`Could not disable auto-merge on PR #${prNumber} before rebasing. Keeping claim so the next pass retries.`)
+        return 'waiting'
+      }
+      autoMergeDisarmed = true
     }
 
     git(tmpDir, ['checkout', '--quiet', '--detach', headRef])
@@ -949,7 +1020,12 @@ async function syncBranchAndWatch(
       )
     }
 
-    enableAutoMerge(prNumber)
+    const armRes = enableAutoMerge(prNumber, newHead)
+    if (armRes === 'merged') {
+      removeLabel(prNumber, PROCESSING_LABEL)
+      await dequeue(depth + 1, String(prNumber))
+      return 'merged'
+    }
     log(`Rebased PR #${prNumber} onto ${TARGET_BRANCH}: ${oldHead.slice(0, 7)} -> ${newHead.slice(0, 7)}.`)
     return 'acted'
   } finally {
@@ -1053,10 +1129,16 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<Maintain
     return { outcome: 'idle' }
   }
 
-  if (status.mergeStateStatus === 'BEHIND') {
-    log(`In-flight PR #${prNumber} is BEHIND \`${TARGET_BRANCH}\`. Rebasing onto latest \`${TARGET_BRANCH}\`.`)
+  if (status.mergeStateStatus === 'BEHIND' || COMMAND === 'dequeue') {
+    log(
+      status.mergeStateStatus === 'BEHIND'
+        ? `In-flight PR #${prNumber} is BEHIND \`${TARGET_BRANCH}\`. Rebasing onto latest \`${TARGET_BRANCH}\`.`
+        : `Checking authoritative git ancestry of in-flight PR #${prNumber} against \`${TARGET_BRANCH}\`.`,
+    )
     const syncOutcome = await syncBranchAndWatch(prNumber, updatedSnap, depth)
-    if (syncOutcome === 'evicted' || syncOutcome === 'released') return { outcome: 'idle' }
+    if (syncOutcome === 'evicted' || syncOutcome === 'released' || syncOutcome === 'merged') {
+      return { outcome: 'idle' }
+    }
     if (syncOutcome === 'acted') return { outcome: 'acted', snap: updatedSnap }
     // syncOutcome === 'waiting': git reported already up to date; fall through to check evaluation.
   }
@@ -1101,7 +1183,12 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<Maintain
 
   if (!updatedSnap.autoMergeRequest) {
     log(`In-flight PR #${prNumber} has no active auto-merge request. Enabling auto-merge.`)
-    enableAutoMerge(prNumber)
+    const armRes = enableAutoMerge(prNumber, updatedSnap.headRefOid, rollup)
+    if (armRes === 'merged') {
+      removeLabel(prNumber, PROCESSING_LABEL)
+      await dequeue(depth + 1, String(prNumber))
+      return { outcome: 'idle' }
+    }
   } else {
     log(
       `In-flight PR #${prNumber} is still valid (mergeStateStatus=${updatedSnap.mergeStateStatus}, head=${updatedSnap.headRefOid.slice(0, 7)}, pending=${pending.length}). Waiting on native auto-merge.`,
@@ -1290,10 +1377,6 @@ async function cleanup(): Promise<void> {
     const blockLabel = findBlockLabel(snap.labels, BLOCK_LABELS)
     if (blockLabel) {
       await releaseBlocked(EVENT_PR_NUMBER, blockLabel, Boolean(snap.autoMergeRequest))
-      return
-    }
-    if (!snap.autoMergeRequest) {
-      enableAutoMerge(EVENT_PR_NUMBER)
     }
     return
   }

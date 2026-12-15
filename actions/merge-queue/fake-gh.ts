@@ -78,6 +78,7 @@ export interface FakeScenario {
   mergeError?: string
   disableMergeError?: string
   enableMergeError?: string
+  directMergeError?: string
   rerunError?: string
   comments?: Array<{ pr: number; body: string }>
   mergeOps?: Array<{ pr: number; args: string[] }>
@@ -376,12 +377,21 @@ if (args[0] === 'pr' && args[1] === 'comment') {
 if (args[0] === 'pr' && args[1] === 'merge') {
   const number = Number(args[2])
   const isDisable = args.includes('--disable-auto')
+  const isAuto = args.includes('--auto')
   scenario.mergeOps = [...(scenario.mergeOps || []), { pr: number, args: args.slice(2) }]
   if (scenario.mergeError) fail(scenario.mergeError)
   if (isDisable && scenario.disableMergeError) fail(scenario.disableMergeError)
-  if (!isDisable && scenario.enableMergeError) fail(scenario.enableMergeError)
+  if (isAuto && scenario.enableMergeError) fail(scenario.enableMergeError)
+  if (!isDisable && !isAuto && scenario.directMergeError) fail(scenario.directMergeError)
   const item = pr(number)
-  item.autoMergeRequest = isDisable ? null : { enabledBy: 'queue' }
+  if (isDisable) {
+    item.autoMergeRequest = null
+  } else if (isAuto) {
+    item.autoMergeRequest = { enabledBy: 'queue' }
+  } else {
+    item.state = 'MERGED'
+    item.autoMergeRequest = null
+  }
   ok('')
 }
 

@@ -876,7 +876,7 @@ test('cleanup handles closed, unlabeled, synchronize, and labeled block events',
     assert.ok(unlabeledRes.scenario.mergeOps?.some((op) => op.pr === 1 && op.args.includes('--disable-auto')))
     assert.ok(labelsOf(unlabeledRes.scenario, 2).includes(PROCESSING))
 
-    // synchronize -> keeps claim and ensures auto-merge armed
+    // synchronize -> keeps claim and does NOT blindly arm auto-merge
     const syncRes = run(
       'cleanup',
       {
@@ -886,7 +886,7 @@ test('cleanup handles closed, unlabeled, synchronize, and labeled block events',
     )
     assertOk(syncRes, /Synchronize on in-flight PR #1/)
     assert.ok(labelsOf(syncRes.scenario, 1).includes(PROCESSING))
-    assert.ok(syncRes.scenario.mergeOps?.some((op) => op.pr === 1 && op.args.includes('--auto')))
+    assert.equal(syncRes.scenario.mergeOps, undefined)
 
     // labeled with block label -> releases claim immediately
     const blockRes = run(
@@ -1087,5 +1087,115 @@ test('dequeue caps recursion depth and handles slurp fallback when gh lacks --sl
     prs: [pr(1, { isDraft: true })],
   })
   assertOk(noSlurp, /Skipping PR #1/)
+})
+
+test('enableAutoMerge falls back to direct merge on clean status when all non-ignored checks pass, and advances queue', () => {
+  const fix = createGitFixture()
+  try {
+    for (const n of [1, 2]) {
+      git(fix.workDir, ['checkout', '-b', `feat-${n}`, 'main', '--quiet'])
+      writeFileSync(join(fix.workDir, `f${n}.txt`), `${n}\n`)
+      git(fix.workDir, ['add', `f${n}.txt`])
+      git(fix.workDir, ['commit', '-m', `f${n}`, '--quiet'])
+      git(fix.workDir, ['push', '-u', 'origin', `feat-${n}`, '--quiet'])
+    }
+    const head1 = fix.headOf('feat-1')
+    const head2 = fix.headOf('feat-2')
+
+    // PR 1 is already up to date & green (failing evidence/ check ignored); --auto throws clean status -> direct merge!
+    const res = run('dequeue', {
+      gitBareRepo: fix.bareDir,
+      enableMergeError: 'GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)',
+      prs: [
+        pr(1, {
+          headRefName: 'feat-1',
+          headRefOid: head1,
+          rollupNodes: [
+            { __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' },
+            { __typename: 'CheckRun', name: 'evidence/pack', status: 'COMPLETED', conclusion: 'FAILURE' },
+          ],
+        }),
+        pr(2, {
+          headRefName: 'feat-2',
+          headRefOid: head2,
+          rollupNodes: [{ __typename: 'CheckRun', name: 'test', status: 'IN_PROGRESS', conclusion: null }],
+        }),
+      ],
+    })
+    assertOk(res, /merging directly/)
+    assert.deepEqual(res.scenario.mergeOps?.[0], { pr: 1, args: ['1', '--auto', '--squash'] })
+    assert.deepEqual(res.scenario.mergeOps?.[1], {
+      pr: 1,
+      args: ['1', '--squash', '--delete-branch', '--match-head-commit', head1],
+    })
+    assert.equal(res.scenario.prs?.[0]?.state, 'MERGED')
+    assert.ok(!labelsOf(res.scenario, 1).includes(PROCESSING))
+    // Queue advanced to PR 2, which has a pending check -> refused direct merge fallback!
+    assert.ok(labelsOf(res.scenario, 2).includes(PROCESSING))
+    assert.equal(res.scenario.prs?.[1]?.state, 'OPEN')
+    assert.match(res.stdout, /Refusing direct merge fallback on PR #2.*test:pending/)
+  } finally {
+    fix.cleanup()
+  }
+})
+
+test('enableAutoMerge refuses direct merge fallback on clean status when a check is failing or pending', () => {
+  const pendingRes = run('check-completion', {
+    enableMergeError: 'GraphQL: Pull request is already mergeable',
+    prs: [
+      pr(1, {
+        labels: [{ name: READY }, { name: PROCESSING }],
+        autoMergeRequest: null,
+        rollupNodes: [{ __typename: 'CheckRun', name: 'ci', status: 'QUEUED', conclusion: null }],
+      }),
+    ],
+  })
+  assertOk(pendingRes, /Refusing direct merge fallback on PR #1.*ci:pending/)
+  assert.deepEqual(pendingRes.scenario.mergeOps, [{ pr: 1, args: ['1', '--auto', '--squash'] }])
+  assert.equal(pendingRes.scenario.prs?.[0]?.state, 'OPEN')
+})
+
+test('dequeue checks authoritative git ancestry for in-flight PR even when GitHub mergeStateStatus lags as CLEAN', () => {
+  const fix = createGitFixture()
+  try {
+    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'feat1.txt'), 'hello\n')
+    git(fix.workDir, ['add', 'feat1.txt'])
+    git(fix.workDir, ['commit', '-m', 'feat1', '--quiet'])
+    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
+    const oldHead = fix.headOf('feat-1')
+
+    // External push advances main while GitHub has not refreshed mergeStateStatus to BEHIND yet
+    git(fix.workDir, ['checkout', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'other.txt'), 'external-push\n')
+    git(fix.workDir, ['commit', '-am', 'external push', '--quiet'])
+    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
+    const mainHead = fix.headOf('main')
+
+    const res = run('dequeue', {
+      gitBareRepo: fix.bareDir,
+      prs: [
+        pr(1, {
+          headRefName: 'feat-1',
+          headRefOid: oldHead,
+          labels: [{ name: READY }, { name: PROCESSING }],
+          mergeStateStatus: 'CLEAN',
+          autoMergeRequest: { enabledBy: 'queue' },
+        }),
+      ],
+    })
+    assertOk(res, /Checking authoritative git ancestry/)
+    assert.match(res.stdout, /Rebased PR #1 onto main/)
+    const newHead = fix.headOf('feat-1')
+    assert.notEqual(newHead, oldHead)
+    const parents = git(fix.bareDir, ['rev-list', '--parents', '-n', '1', newHead]).split(' ').slice(1)
+    assert.deepEqual(parents, [mainHead])
+    assert.deepEqual(res.scenario.mergeOps, [
+      { pr: 1, args: ['1', '--disable-auto'] },
+      { pr: 1, args: ['1', '--auto', '--squash'] },
+    ])
+  } finally {
+    fix.cleanup()
+  }
 })
 

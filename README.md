@@ -90,7 +90,7 @@ jobs:
 ## Development
 
 ```bash
-npm ci
+npm install
 npm run typecheck
 npm test
 ```

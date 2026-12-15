@@ -26,9 +26,8 @@ jobs:
 
       - uses: actions/setup-node@main
         with:
-          node-version: '22'
-          cache: 'npm'
+          node-version: 'lts/*'
 
-      - run: npm ci
+      - run: npm install --no-audit --no-fund
       - run: npm run typecheck
       - run: npm test
