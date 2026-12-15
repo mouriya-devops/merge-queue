@@ -1199,3 +1199,375 @@ test('dequeue checks authoritative git ancestry for in-flight PR even when GitHu
   }
 })
 
+// ---- require_checks=false (checkless / GitHub Free private repos) & hardened require_checks=true fallback ----
+
+test('require_checks=false: rebase with u0 preserved direct-merges with --match-head-commit without --auto and advances queue', () => {
+  const fix = createGitFixture()
+  try {
+    // PR 1 adds a file from initial main
+    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'feat1.txt'), 'feat-1\n')
+    git(fix.workDir, ['add', 'feat1.txt'])
+    git(fix.workDir, ['commit', '-m', 'add feat1', '--quiet'])
+    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
+    const oldHead1 = fix.headOf('feat-1')
+
+    // main advances on unrelated file so PR 1 must rebase
+    git(fix.workDir, ['checkout', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'other.txt'), 'other-2\n')
+    git(fix.workDir, ['commit', '-am', 'advance main', '--quiet'])
+    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
+    const mainHead = fix.headOf('main')
+
+    // PR 2 is already based on latest main
+    git(fix.workDir, ['checkout', '-b', 'feat-2', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'feat2.txt'), 'feat-2\n')
+    git(fix.workDir, ['add', 'feat2.txt'])
+    git(fix.workDir, ['commit', '-m', 'add feat2', '--quiet'])
+    git(fix.workDir, ['push', '-u', 'origin', 'feat-2', '--quiet'])
+    const head2 = fix.headOf('feat-2')
+
+    const res = run(
+      'dequeue',
+      {
+        gitBareRepo: fix.bareDir,
+        enableMergeError: 'GraphQL: Pull request Auto merge is not allowed for this repository',
+        prs: [
+          pr(1, { headRefName: 'feat-1', headRefOid: oldHead1, rollupNodes: [] }),
+          pr(2, { headRefName: 'feat-2', headRefOid: head2, rollupNodes: [] }),
+        ],
+      },
+      { MQ_REQUIRE_CHECKS: 'false' },
+    )
+    assertOk(res, /Directly merged PR #1/)
+    const newHead1 = fix.headOf('feat-1')
+    assert.notEqual(newHead1, oldHead1)
+    const parents = git(fix.bareDir, ['rev-list', '--parents', '-n', '1', newHead1]).split(' ').slice(1)
+    assert.deepEqual(parents, [mainHead])
+
+    // Must NEVER call --auto
+    assert.ok(
+      !(res.scenario.mergeOps || []).some((op) => op.args.includes('--auto')),
+      `unexpected --auto call: ${JSON.stringify(res.scenario.mergeOps)}`,
+    )
+    assert.deepEqual(res.scenario.mergeOps, [
+      { pr: 1, args: ['1', '--squash', '--delete-branch', '--match-head-commit', newHead1] },
+      { pr: 2, args: ['2', '--squash', '--delete-branch', '--match-head-commit', head2] },
+    ])
+    assert.equal(res.scenario.prs?.[0]?.state, 'MERGED')
+    assert.equal(res.scenario.prs?.[1]?.state, 'MERGED')
+    assert.ok(!labelsOf(res.scenario, 1).includes(PROCESSING))
+    assert.ok(!labelsOf(res.scenario, 2).includes(PROCESSING))
+  } finally {
+    fix.cleanup()
+  }
+})
+
+test('require_checks=false: u0 divergence with verify_patch_id=true still refuses push, evicts, and advances queue', () => {
+  const fix = createGitFixture()
+  try {
+    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'other.txt'), 'other-shared\n')
+    git(fix.workDir, ['commit', '-am', 'shared change', '--quiet'])
+    writeFileSync(join(fix.workDir, 'unique.txt'), 'unique\n')
+    git(fix.workDir, ['add', 'unique.txt'])
+    git(fix.workDir, ['commit', '-m', 'unique change', '--quiet'])
+    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
+    const oldHead1 = fix.headOf('feat-1')
+
+    git(fix.workDir, ['checkout', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'other.txt'), 'other-shared\n')
+    git(fix.workDir, ['commit', '-am', 'main lands shared change', '--quiet'])
+    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
+
+    git(fix.workDir, ['checkout', '-b', 'feat-2', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'pr2.txt'), 'pr2\n')
+    git(fix.workDir, ['add', 'pr2.txt'])
+    git(fix.workDir, ['commit', '-m', 'pr2', '--quiet'])
+    git(fix.workDir, ['push', '-u', 'origin', 'feat-2', '--quiet'])
+    const head2 = fix.headOf('feat-2')
+
+    const res = run(
+      'dequeue',
+      {
+        gitBareRepo: fix.bareDir,
+        prs: [
+          pr(1, { headRefName: 'feat-1', headRefOid: oldHead1, rollupNodes: [] }),
+          pr(2, { headRefName: 'feat-2', headRefOid: head2, rollupNodes: [] }),
+        ],
+      },
+      { MQ_REQUIRE_CHECKS: 'false', MQ_VERIFY_PATCH_ID: 'true' },
+    )
+    assertOk(res, /changed zero-context patch-id/)
+    assert.equal(fix.headOf('feat-1'), oldHead1)
+    assert.equal(res.scenario.prs?.[0]?.state, 'OPEN')
+    assert.deepEqual(labelsOf(res.scenario, 1), [ACTION_REQUIRED])
+    assert.match(
+      res.scenario.comments?.[0]?.body || '',
+      new RegExp(`^<!-- merge-queue:evicted head=${oldHead1} reason=patch_changed -->`),
+    )
+    // PR 2 was chained and direct-merged without --auto
+    assert.ok(!(res.scenario.mergeOps || []).some((op) => op.args.includes('--auto')))
+    assert.ok(
+      (res.scenario.mergeOps || []).some(
+        (op) => op.pr === 2 && op.args.includes('--match-head-commit') && op.args.includes(head2),
+      ),
+    )
+    assert.equal(res.scenario.prs?.[1]?.state, 'MERGED')
+  } finally {
+    fix.cleanup()
+  }
+})
+
+test('require_checks=false: already up-to-date direct-merges without --auto and still evicts CONFLICTING', () => {
+  const fix = createGitFixture()
+  try {
+    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'f1.txt'), '1\n')
+    git(fix.workDir, ['add', 'f1.txt'])
+    git(fix.workDir, ['commit', '-m', 'f1', '--quiet'])
+    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
+    const head1 = fix.headOf('feat-1')
+
+    const okRes = run(
+      'dequeue',
+      {
+        gitBareRepo: fix.bareDir,
+        prs: [
+          pr(1, {
+            headRefName: 'feat-1',
+            headRefOid: head1,
+            mergeable: 'UNKNOWN',
+            mergeableSequence: ['UNKNOWN', 'MERGEABLE'],
+            rollupNodes: [],
+          }),
+        ],
+      },
+      { MQ_REQUIRE_CHECKS: 'false' },
+    )
+    assertOk(okRes, /Directly merged PR #1/)
+    assert.deepEqual(okRes.scenario.mergeOps, [
+      { pr: 1, args: ['1', '--squash', '--delete-branch', '--match-head-commit', head1] },
+    ])
+    assert.equal(okRes.scenario.prs?.[0]?.state, 'MERGED')
+    assert.ok(!labelsOf(okRes.scenario, 1).includes(PROCESSING))
+
+    // CONFLICTING still evicts without attempting direct merge
+    const conflictRes = run(
+      'dequeue',
+      {
+        gitBareRepo: fix.bareDir,
+        prs: [
+          pr(1, {
+            headRefName: 'feat-1',
+            headRefOid: head1,
+            mergeable: 'UNKNOWN',
+            mergeableSequence: ['CONFLICTING'],
+            rollupNodes: [],
+          }),
+        ],
+      },
+      { MQ_REQUIRE_CHECKS: 'false' },
+    )
+    assertOk(conflictRes, /reported CONFLICTING/)
+    assert.deepEqual(labelsOf(conflictRes.scenario, 1), [ACTION_REQUIRED])
+    assert.equal(conflictRes.scenario.prs?.[0]?.state, 'OPEN')
+
+    // DRY_RUN logs [dry-run] would direct merge and makes zero mutations
+    const dryRes = run(
+      'dequeue',
+      {
+        gitBareRepo: fix.bareDir,
+        prs: [pr(1, { headRefName: 'feat-1', headRefOid: head1, rollupNodes: [] })],
+      },
+      { MQ_REQUIRE_CHECKS: 'false', MQ_DRY_RUN: 'true' },
+    )
+    assertOk(dryRes, /\[dry-run\] would direct merge PR #1/)
+    assert.equal(dryRes.scenario.mergeOps, undefined)
+  } finally {
+    fix.cleanup()
+  }
+})
+
+test('require_checks=false: maintainInFlight (watchdog) direct-merges without --auto and handles merge errors', () => {
+  const head1 = '1111111111111111111111111111111111111111'
+
+  // Watchdog on up-to-date mergeable in-flight PR -> direct merge, never calls --auto
+  const okRes = run(
+    'watchdog',
+    {
+      prs: [
+        pr(1, {
+          headRefOid: head1,
+          labels: [{ name: READY }, { name: PROCESSING }],
+          mergeable: 'MERGEABLE',
+          mergeStateStatus: 'CLEAN',
+          rollupNodes: [],
+        }),
+      ],
+    },
+    { MQ_REQUIRE_CHECKS: 'false' },
+  )
+  assertOk(okRes, /Directly merged PR #1/)
+  assert.deepEqual(okRes.scenario.mergeOps, [
+    { pr: 1, args: ['1', '--squash', '--delete-branch', '--match-head-commit', head1] },
+  ])
+  assert.equal(okRes.scenario.prs?.[0]?.state, 'MERGED')
+  assert.ok(!labelsOf(okRes.scenario, 1).includes(PROCESSING))
+
+  // Transient direct-merge failure releases PROCESSING_LABEL (keeps READY) so next pass retries
+  const transientRes = run(
+    'watchdog',
+    {
+      directMergeError: 'GraphQL: Head branch was modified (mergePullRequest)',
+      prs: [
+        pr(1, {
+          headRefOid: head1,
+          labels: [{ name: READY }, { name: PROCESSING }],
+          mergeable: 'MERGEABLE',
+          mergeStateStatus: 'CLEAN',
+          rollupNodes: [],
+        }),
+      ],
+    },
+    { MQ_REQUIRE_CHECKS: 'false' },
+  )
+  assertOk(transientRes, /Releasing "merge-queue: processing" on PR #1/)
+  assert.deepEqual(labelsOf(transientRes.scenario, 1), [READY])
+  assert.equal(transientRes.scenario.prs?.[0]?.state, 'OPEN')
+
+  // Conflict error on direct merge evicts with reason=conflict
+  const conflictRes = run(
+    'watchdog',
+    {
+      directMergeError: 'Pull request is not mergeable: merge conflict',
+      prs: [
+        pr(1, {
+          headRefOid: head1,
+          labels: [{ name: READY }, { name: PROCESSING }],
+          mergeable: 'MERGEABLE',
+          mergeStateStatus: 'CLEAN',
+          rollupNodes: [],
+        }),
+      ],
+    },
+    { MQ_REQUIRE_CHECKS: 'false' },
+  )
+  assertOk(conflictRes, /Direct merge onto `main` failed because the PR is conflicting/)
+  assert.deepEqual(labelsOf(conflictRes.scenario, 1), [ACTION_REQUIRED])
+  assert.match(
+    conflictRes.scenario.comments?.[0]?.body || '',
+    new RegExp(`^<!-- merge-queue:evicted head=${head1} reason=conflict -->`),
+  )
+
+  // Permission error on direct merge fails closed (non-zero exit)
+  const permRes = run(
+    'watchdog',
+    {
+      directMergeError: 'HTTP 403: Resource not accessible by integration',
+      prs: [
+        pr(1, {
+          headRefOid: head1,
+          labels: [{ name: READY }, { name: PROCESSING }],
+          mergeable: 'MERGEABLE',
+          mergeStateStatus: 'CLEAN',
+          rollupNodes: [],
+        }),
+      ],
+    },
+    { MQ_REQUIRE_CHECKS: 'false' },
+  )
+  assert.notEqual(permRes.status, 0)
+})
+
+test('require_checks=true: clean status or auto-merge not allowed with 0 checks refuses direct merge and waits; merges once checks pass', () => {
+  // 0 checks + clean status right after rebase on dequeue -> MUST NOT merge prematurely!
+  const fix = createGitFixture()
+  try {
+    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'f1.txt'), '1\n')
+    git(fix.workDir, ['add', 'f1.txt'])
+    git(fix.workDir, ['commit', '-m', 'f1', '--quiet'])
+    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
+    const oldHead = fix.headOf('feat-1')
+
+    git(fix.workDir, ['checkout', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'other.txt'), 'other-2\n')
+    git(fix.workDir, ['commit', '-am', 'advance main', '--quiet'])
+    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
+
+    const postRebaseZero = run('dequeue', {
+      gitBareRepo: fix.bareDir,
+      enableMergeError: 'GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)',
+      prs: [pr(1, { headRefName: 'feat-1', headRefOid: oldHead, rollupNodes: [] })],
+    })
+    assertOk(postRebaseZero, /zero non-ignored status checks reported while require_checks=true/)
+    assert.deepEqual(postRebaseZero.scenario.mergeOps, [{ pr: 1, args: ['1', '--auto', '--squash'] }])
+    assert.equal(postRebaseZero.scenario.prs?.[0]?.state, 'OPEN')
+    assert.ok(labelsOf(postRebaseZero.scenario, 1).includes(PROCESSING))
+  } finally {
+    fix.cleanup()
+  }
+
+  // 0 checks + clean status on check-completion -> refuses direct merge and waits
+  const cleanZero = run('check-completion', {
+    enableMergeError: 'GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)',
+    prs: [
+      pr(1, {
+        labels: [{ name: READY }, { name: PROCESSING }],
+        autoMergeRequest: null,
+        rollupNodes: [],
+      }),
+    ],
+  })
+  assertOk(cleanZero, /zero non-ignored status checks reported while require_checks=true/)
+  assert.deepEqual(cleanZero.scenario.mergeOps, [{ pr: 1, args: ['1', '--auto', '--squash'] }])
+  assert.equal(cleanZero.scenario.prs?.[0]?.state, 'OPEN')
+  assert.ok(labelsOf(cleanZero.scenario, 1).includes(PROCESSING))
+
+  // 0 checks + auto-merge is not allowed (both hyphenated and space variants) -> refuses direct merge and waits
+  for (const errMsg of [
+    'GraphQL: Pull request auto-merge is not allowed for this repository (enablePullRequestAutoMerge)',
+    'GraphQL: Pull request Auto merge is not allowed for this repository (enablePullRequestAutoMerge)',
+  ]) {
+    const noAutoZero = run('check-completion', {
+      enableMergeError: errMsg,
+      prs: [
+        pr(1, {
+          labels: [{ name: READY }, { name: PROCESSING }],
+          autoMergeRequest: null,
+          rollupNodes: [
+            // Only an ignored evidence/ check -> 0 non-ignored checks!
+            { __typename: 'CheckRun', name: 'evidence/pack', status: 'COMPLETED', conclusion: 'SUCCESS' },
+          ],
+        }),
+      ],
+    })
+    assertOk(noAutoZero, /zero non-ignored status checks reported while require_checks=true/)
+    assert.deepEqual(noAutoZero.scenario.mergeOps, [{ pr: 1, args: ['1', '--auto', '--squash'] }])
+    assert.equal(noAutoZero.scenario.prs?.[0]?.state, 'OPEN')
+    assert.ok(labelsOf(noAutoZero.scenario, 1).includes(PROCESSING))
+  }
+
+  // auto-merge is not allowed WITH >=1 passing check -> direct merges with --match-head-commit
+  const head1 = '2222222222222222222222222222222222222222'
+  const noAutoGreen = run('check-completion', {
+    enableMergeError: 'GraphQL: Pull request auto-merge is not allowed for this repository',
+    prs: [
+      pr(1, {
+        headRefOid: head1,
+        labels: [{ name: READY }, { name: PROCESSING }],
+        autoMergeRequest: null,
+        rollupNodes: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+      }),
+    ],
+  })
+  assertOk(noAutoGreen, /merging directly/)
+  assert.deepEqual(noAutoGreen.scenario.mergeOps, [
+    { pr: 1, args: ['1', '--auto', '--squash'] },
+    { pr: 1, args: ['1', '--squash', '--delete-branch', '--match-head-commit', head1] },
+  ])
+  assert.equal(noAutoGreen.scenario.prs?.[0]?.state, 'MERGED')
+  assert.ok(!labelsOf(noAutoGreen.scenario, 1).includes(PROCESSING))
+})
+

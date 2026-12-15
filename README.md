@@ -12,7 +12,7 @@ Stateless, rebase-based GitHub Actions merge queue with `patch-id` / zero-contex
   - Stale clock: `max(latest processing_label timeline event, head commit committedDate)`.
   - Cancelled-check rerun budget: authoritative `run_attempt` from `repos/{repo}/actions/runs?head_sha=<sha>`.
 - **Deterministic FIFO**: Ready PRs are ordered by latest `ready_label` timestamp (fallback `createdAt`, tie-break PR number).
-- **Check evaluation**: Evaluates all CheckRuns and StatusContexts on `headRefOid` via GraphQL `statusCheckRollup.contexts` (using `github.token`), ignoring names matching `ignore_check_prefixes` (default `evidence/`).
+- **Check evaluation & checkless repos**: By default (`require_checks: true`), evaluates all CheckRuns and StatusContexts on `headRefOid` via GraphQL `statusCheckRollup.contexts` (using `github.token`), ignoring names matching `ignore_check_prefixes` (default `evidence/`), and refuses direct-merge fallback when zero non-ignored checks are reported so a rebase can never race ahead of CI registration. Set `require_checks: false` for checkless or GitHub Free private repositories (where branch protection and `allow_auto_merge` are unavailable) to skip `--auto` and direct-merge immediately after rebase + `u0` verification.
 - **Machine-readable eviction marker**: Eviction comments prepend `<!-- merge-queue:evicted head=<headRefOid> reason=<conflict|patch_changed|checks_failed|checks_cancelled|stale|fork_pr|review_blocked|update_failed> -->` so downstream automation can distinguish unchanged evictions from PRs updated with a fix commit.
 - **Zero runtime dependencies**: Runs straight from `.ts` source via Node 22+ native type stripping.
 
@@ -60,14 +60,14 @@ jobs:
 
 ## Prerequisites
 
-1. **Repository Auto-Merge enabled** (`Settings -> General -> Allow auto-merge`).
-2. **Branch Protection / Ruleset on `target_branch`**:
-   - Require branches to be up to date before merging (`strict: true`).
-   - Configure required status checks (e.g. `test`).
-3. **GitHub App (recommended) or PAT**:
+1. **Repository Auto-Merge & Branch Protection** (when `require_checks: true`, default):
+   - Enable `Settings -> General -> Allow auto-merge`.
+   - Configure Branch Protection / Ruleset on `target_branch` with `strict: true` (require branches to be up to date) and required status checks (e.g. `test`).
+   - For checkless or GitHub Free private repos (where GitHub disables branch protection and `allow_auto_merge`), pass `require_checks: false` in the caller workflow; the queue will rebase, enforce `verify_patch_id`, and direct-merge with `--match-head-commit` without calling `--auto`.
+2. **GitHub App (recommended) or PAT**:
    - Grant the App `Contents: Read & write`, `Pull requests: Read & write`, and `Issues: Read & write` on target repositories, and pass `merge_queue_app_id` + `merge_queue_app_private_key` (or `merge_queue_token`).
    - Using default `GITHUB_TOKEN` works in `dry_run: true`, but live pushes and auto-merges performed by `GITHUB_TOKEN` do not trigger downstream GitHub Actions workflows.
-4. **Labels**: Create `merge-queue: ready`, `merge-queue: processing`, and `merge-queue: action-required` (or customize via inputs).
+3. **Labels**: Create `merge-queue: ready`, `merge-queue: processing`, and `merge-queue: action-required` (or customize via inputs).
 
 ## Inputs (`workflow_call`)
 
@@ -80,6 +80,7 @@ jobs:
 | `requires_action_label` | `merge-queue: action-required` | System label applied on eviction. |
 | `block_labels` | `dont merge,do not merge` | Hold labels that pause/skip a PR and disarm auto-merge. |
 | `require_review` | `false` | When `true`, skip `REVIEW_REQUIRED` and evict `CHANGES_REQUESTED`. |
+| `require_checks` | `true` | Require PR checks & auto-merge; set `false` for checkless / GitHub Free private repos to direct-merge immediately after rebase. |
 | `verify_patch_id` | `true` | Evict instead of pushing if rebase alters both `patch-id` and `u0`. |
 | `ignore_check_prefixes` | `evidence/` | Check/status name prefixes excluded from check evaluation. |
 | `stale_after_minutes` | `90` | Watchdog stale threshold in minutes. |

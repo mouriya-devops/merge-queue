@@ -44,6 +44,14 @@ inputs:
       When false (default), reviewDecision is not enforced by the queue.
     required: false
     default: 'false'
+  require_checks:
+    description: >
+      When true (default), requires status checks and uses auto-merge (refusing
+      direct merge fallback when zero checks are reported). When false, skips
+      auto-merge and merges directly after rebase (for checkless / GitHub Free
+      private repos).
+    required: false
+    default: 'true'
   verify_patch_id:
     description: >
       When true (default), refuses to push a rebase if both full patch-id and
@@ -165,6 +173,7 @@ runs:
         MQ_REQUIRES_ACTION_LABEL: ${{ inputs.requires_action_label }}
         MQ_BLOCK_LABELS: ${{ inputs.block_labels }}
         MQ_REQUIRE_REVIEW: ${{ inputs.require_review }}
+        MQ_REQUIRE_CHECKS: ${{ inputs.require_checks }}
         MQ_VERIFY_PATCH_ID: ${{ inputs.verify_patch_id }}
         MQ_IGNORE_CHECK_PREFIXES: ${{ inputs.ignore_check_prefixes }}
         MQ_STALE_AFTER_MINUTES: ${{ inputs.stale_after_minutes }}

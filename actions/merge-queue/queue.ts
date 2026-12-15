@@ -189,6 +189,7 @@ const PROCESSING_LABEL = process.env.MQ_PROCESSING_LABEL || 'merge-queue: proces
 const REQUIRES_ACTION_LABEL = process.env.MQ_REQUIRES_ACTION_LABEL || 'merge-queue: action-required'
 const BLOCK_LABELS = parseList(process.env.MQ_BLOCK_LABELS, 'dont merge,do not merge')
 const REQUIRE_REVIEW = process.env.MQ_REQUIRE_REVIEW === 'true'
+const REQUIRE_CHECKS = process.env.MQ_REQUIRE_CHECKS !== 'false'
 const VERIFY_PATCH_ID = process.env.MQ_VERIFY_PATCH_ID !== 'false'
 const IGNORE_CHECK_PREFIXES = parseList(process.env.MQ_IGNORE_CHECK_PREFIXES, 'evidence/')
 const STALE_AFTER_MINUTES = parseNumberEnv(process.env.MQ_STALE_AFTER_MINUTES, 90, 0)
@@ -467,7 +468,7 @@ function enableAutoMerge(
   prNumber: PrNumber,
   headRefOid: string,
   existingRollup?: CommitRollup | null,
-): 'armed' | 'merged' | 'failed' {
+): 'armed' | 'merged' | 'waiting' | 'failed' {
   logAction(`enable auto-merge (--${MERGE_METHOD}) on PR #${prNumber}`)
   if (DRY_RUN) return 'armed'
   try {
@@ -475,14 +476,14 @@ function enableAutoMerge(
     return 'armed'
   } catch (err) {
     const message = errorText(err)
-    if (/clean status|already mergeable/i.test(message)) {
+    if (/clean status|already mergeable|auto[- ]merge is not allowed/i.test(message)) {
       let rollup: CommitRollup | null = existingRollup ?? null
       if (!rollup) {
         try {
           rollup = readCommitRollup(headRefOid)
         } catch (rollupErr) {
           log(
-            `Warning: PR #${prNumber} reported clean status on --auto, but could not verify checks for direct merge: ${errorText(rollupErr).split('\n')[0]}`,
+            `Warning: PR #${prNumber} could not enable --auto (${message.split('\n')[0]}), and could not verify checks for direct merge: ${errorText(rollupErr).split('\n')[0]}`,
           )
           return 'failed'
         }
@@ -492,12 +493,18 @@ function enableAutoMerge(
       )
       if (blockers.length > 0) {
         log(
-          `Refusing direct merge fallback on PR #${prNumber} (${headRefOid.slice(0, 7)}): non-passing check(s) present (${blockers.map((c) => `${c.name}:${c.bucket}`).join(', ')}).`,
+          `Refusing direct merge fallback on PR #${prNumber} (${headRefOid.slice(0, 7)}): non-passing check(s) present (${blockers.map((c) => `${c.name}:${c.bucket}`).join(', ')}). Waiting for checks to settle.`,
         )
-        return 'failed'
+        return 'waiting'
+      }
+      if (REQUIRE_CHECKS && rollup.checks.length === 0) {
+        log(
+          `Refusing direct merge fallback on PR #${prNumber} (${headRefOid.slice(0, 7)}): zero non-ignored status checks reported while require_checks=true. Waiting for CI checks to register.`,
+        )
+        return 'waiting'
       }
       log(
-        `PR #${prNumber} is already in clean status with zero failing/cancelled/pending checks; merging directly (--${MERGE_METHOD} --delete-branch --match-head-commit ${headRefOid}).`,
+        `PR #${prNumber} has ${rollup.checks.length} passing check(s) with zero failing/cancelled/pending checks; merging directly (--${MERGE_METHOD} --delete-branch --match-head-commit ${headRefOid}).`,
       )
       try {
         gh([
@@ -518,6 +525,67 @@ function enableAutoMerge(
     log(`Warning: could not enable auto-merge on PR #${prNumber}: ${message.split('\n')[0]}`)
     return 'failed'
   }
+}
+
+async function directMergePr(
+  prNumber: PrNumber,
+  headRefOid: string,
+  depth = 0,
+): Promise<'acted' | 'evicted' | 'released'> {
+  logAction(`direct merge PR #${prNumber} (--${MERGE_METHOD} --delete-branch --match-head-commit ${headRefOid})`)
+  if (DRY_RUN) return 'acted'
+  try {
+    gh([
+      'pr',
+      'merge',
+      String(prNumber),
+      `--${MERGE_METHOD}`,
+      '--delete-branch',
+      '--match-head-commit',
+      headRefOid,
+    ])
+  } catch (err) {
+    const message = errorText(err)
+    log(`Direct merge failed for PR #${prNumber} (${headRefOid.slice(0, 7)}): ${message.split('\n')[0]}`)
+    if (/403|forbidden|resource not accessible|permission|not authorized|must have write access/i.test(message)) {
+      throw err
+    }
+    let isConflicting = /conflict|not mergeable|merge conflict/i.test(message)
+    if (!isConflicting) {
+      try {
+        const current = ghJson<{ mergeable: string; mergeStateStatus: string }>([
+          'pr',
+          'view',
+          String(prNumber),
+          '--json',
+          'mergeable,mergeStateStatus',
+        ])
+        if (current.mergeable === 'CONFLICTING' || current.mergeStateStatus === 'DIRTY') {
+          isConflicting = true
+        }
+      } catch {
+        // Unable to inspect mergeability; release claim so next pass retries.
+      }
+    }
+    if (isConflicting) {
+      await evict(
+        prNumber,
+        `Direct merge onto \`${TARGET_BRANCH}\` failed because the PR is conflicting. Resolve the conflict manually, then re-add \`${READY_LABEL}\`.`,
+        'conflict',
+        headRefOid,
+        depth,
+        true,
+      )
+      return 'evicted'
+    }
+    log(`Releasing "${PROCESSING_LABEL}" on PR #${prNumber} so the next pass retries direct merge.`)
+    removeLabel(prNumber, PROCESSING_LABEL)
+    return 'released'
+  }
+  log(`Directly merged PR #${prNumber} (--${MERGE_METHOD}, head=${headRefOid.slice(0, 7)}).`)
+  removeLabel(prNumber, PROCESSING_LABEL)
+  await dequeue(depth + 1, String(prNumber))
+  return 'acted'
 }
 
 function disableAutoMerge(prNumber: PrNumber): boolean {
@@ -864,6 +932,9 @@ async function syncBranchAndWatch(
       disableAutoMerge(prNumber)
     }
     logAction(`rebase PR #${prNumber} (${snap.headRefName}) onto ${TARGET_BRANCH} and force-with-lease push`)
+    if (!REQUIRE_CHECKS) {
+      return await directMergePr(prNumber, snap.headRefOid, depth)
+    }
     enableAutoMerge(prNumber, snap.headRefOid)
     return 'acted'
   }
@@ -905,6 +976,9 @@ async function syncBranchAndWatch(
           true,
         )
         return 'evicted'
+      }
+      if (!REQUIRE_CHECKS) {
+        return await directMergePr(prNumber, oldHead, depth)
       }
       if (!snap.autoMergeRequest || autoMergeDisarmed) {
         const armRes = enableAutoMerge(prNumber, oldHead)
@@ -1016,8 +1090,13 @@ async function syncBranchAndWatch(
     }
     if (!settled) {
       log(
-        `Warning: GitHub headRefOid for PR #${prNumber} did not match ${newHead.slice(0, 7)} within ${(UPDATE_BRANCH_POLL_ATTEMPTS * UPDATE_BRANCH_POLL_INTERVAL_MS) / 1000}s; arming auto-merge anyway.`,
+        `Warning: GitHub headRefOid for PR #${prNumber} did not match ${newHead.slice(0, 7)} within ${(UPDATE_BRANCH_POLL_ATTEMPTS * UPDATE_BRANCH_POLL_INTERVAL_MS) / 1000}s; ${REQUIRE_CHECKS ? 'arming auto-merge anyway' : 'attempting direct merge anyway'}.`,
       )
+    }
+
+    if (!REQUIRE_CHECKS) {
+      log(`Rebased PR #${prNumber} onto ${TARGET_BRANCH}: ${oldHead.slice(0, 7)} -> ${newHead.slice(0, 7)}.`)
+      return await directMergePr(prNumber, newHead, depth)
     }
 
     const armRes = enableAutoMerge(prNumber, newHead)
@@ -1141,6 +1220,12 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<Maintain
     }
     if (syncOutcome === 'acted') return { outcome: 'acted', snap: updatedSnap }
     // syncOutcome === 'waiting': git reported already up to date; fall through to check evaluation.
+  }
+
+  if (!REQUIRE_CHECKS) {
+    log(`In-flight PR #${prNumber} is up to date and mergeable (require_checks=false). Executing direct merge.`)
+    const mergeOutcome = await directMergePr(prNumber, updatedSnap.headRefOid, depth)
+    return { outcome: mergeOutcome === 'acted' ? 'acted' : 'idle', snap: updatedSnap }
   }
 
   let rollup: CommitRollup | null = null

@@ -32,6 +32,10 @@ on:
         description: 'Enforce reviewDecision (skip REVIEW_REQUIRED, evict CHANGES_REQUESTED).'
         type: boolean
         default: false
+      require_checks:
+        description: 'Require PR checks and auto-merge before merging. Set false for checkless or GitHub Free private repos to direct-merge after rebase.'
+        type: boolean
+        default: true
       verify_patch_id:
         description: 'Refuse push and evict if rebase changes zero-context (u0) patch-id.'
         type: boolean
@@ -105,6 +109,7 @@ jobs:
           requires_action_label: ${{ inputs.requires_action_label }}
           block_labels: ${{ inputs.block_labels }}
           require_review: ${{ inputs.require_review }}
+          require_checks: ${{ inputs.require_checks }}
           verify_patch_id: ${{ inputs.verify_patch_id }}
           ignore_check_prefixes: ${{ inputs.ignore_check_prefixes }}
           stale_after_minutes: ${{ inputs.stale_after_minutes }}
@@ -142,6 +147,7 @@ jobs:
           requires_action_label: ${{ inputs.requires_action_label }}
           block_labels: ${{ inputs.block_labels }}
           require_review: ${{ inputs.require_review }}
+          require_checks: ${{ inputs.require_checks }}
           verify_patch_id: ${{ inputs.verify_patch_id }}
           ignore_check_prefixes: ${{ inputs.ignore_check_prefixes }}
           stale_after_minutes: ${{ inputs.stale_after_minutes }}
@@ -187,6 +193,7 @@ jobs:
           requires_action_label: ${{ inputs.requires_action_label }}
           block_labels: ${{ inputs.block_labels }}
           require_review: ${{ inputs.require_review }}
+          require_checks: ${{ inputs.require_checks }}
           verify_patch_id: ${{ inputs.verify_patch_id }}
           ignore_check_prefixes: ${{ inputs.ignore_check_prefixes }}
           stale_after_minutes: ${{ inputs.stale_after_minutes }}
@@ -226,6 +233,7 @@ jobs:
           requires_action_label: ${{ inputs.requires_action_label }}
           block_labels: ${{ inputs.block_labels }}
           require_review: ${{ inputs.require_review }}
+          require_checks: ${{ inputs.require_checks }}
           verify_patch_id: ${{ inputs.verify_patch_id }}
           ignore_check_prefixes: ${{ inputs.ignore_check_prefixes }}
           stale_after_minutes: ${{ inputs.stale_after_minutes }}
