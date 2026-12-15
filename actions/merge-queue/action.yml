@@ -28,6 +28,14 @@ inputs:
     description: 'System-owned label marking the single PR currently in flight.'
     required: false
     default: 'merge-queue: processing'
+  preparing_label:
+    description: >
+      Optional label marking an open transaction: while present on the in-flight
+      PR, the queue holds the lock and rebases onto target_branch without
+      merging, skips patch-id/u0 checks, and keeps the lock across CI failures,
+      synchronize pushes, and rebase conflicts until removed.
+    required: false
+    default: 'merge-queue: preparing'
   requires_action_label:
     description: 'System-owned label applied when a PR is evicted from the queue.'
     required: false
@@ -170,6 +178,7 @@ runs:
         MQ_MERGE_METHOD: ${{ inputs.merge_method }}
         MQ_READY_LABEL: ${{ inputs.ready_label }}
         MQ_PROCESSING_LABEL: ${{ inputs.processing_label }}
+        MQ_PREPARING_LABEL: ${{ inputs.preparing_label }}
         MQ_REQUIRES_ACTION_LABEL: ${{ inputs.requires_action_label }}
         MQ_BLOCK_LABELS: ${{ inputs.block_labels }}
         MQ_REQUIRE_REVIEW: ${{ inputs.require_review }}

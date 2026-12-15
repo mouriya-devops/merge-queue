@@ -100,6 +100,19 @@ interface RollupGraphQLResponse {
   }
 }
 
+interface PrCommentsGraphQLResponse {
+  errors?: Array<{ message?: string }>
+  data?: {
+    repository?: {
+      pullRequest?: {
+        comments?: {
+          nodes?: Array<{ body?: string | null } | null>
+        } | null
+      } | null
+    } | null
+  }
+}
+
 type CheckBucket = 'fail' | 'cancelled' | 'pending' | 'pass'
 
 interface EvaluatedCheck {
@@ -137,6 +150,7 @@ type EvictReason =
   | 'checks_failed'
   | 'checks_cancelled'
   | 'stale'
+  | 'stale-transaction'
   | 'fork_pr'
   | 'review_blocked'
   | 'update_failed'
@@ -186,6 +200,7 @@ if (!VALID_MERGE_METHODS.has(MERGE_METHOD)) {
 }
 const READY_LABEL = process.env.MQ_READY_LABEL || 'merge-queue: ready'
 const PROCESSING_LABEL = process.env.MQ_PROCESSING_LABEL || 'merge-queue: processing'
+const PREPARING_LABEL = (process.env.MQ_PREPARING_LABEL ?? 'merge-queue: preparing').trim()
 const REQUIRES_ACTION_LABEL = process.env.MQ_REQUIRES_ACTION_LABEL || 'merge-queue: action-required'
 const BLOCK_LABELS = parseList(process.env.MQ_BLOCK_LABELS, 'dont merge,do not merge')
 const REQUIRE_REVIEW = process.env.MQ_REQUIRE_REVIEW === 'true'
@@ -342,6 +357,14 @@ function isGitAncestor(dir: string, ancestor: string, descendant: string): boole
 
 // ---- helpers ----
 
+function labelNamesOf(labels: GhLabel[] | undefined): string[] {
+  return (labels || []).map((l) => l.name)
+}
+
+function isPreparing(labels: readonly string[]): boolean {
+  return PREPARING_LABEL !== '' && labels.includes(PREPARING_LABEL)
+}
+
 function findBlockLabel(labels: GhLabel[] | undefined, blockLabels: string[]): string | null {
   if (!labels || blockLabels.length === 0) return null
   const blockedLower = new Set(blockLabels.map((l) => l.toLowerCase()))
@@ -462,6 +485,62 @@ function comment(prNumber: PrNumber, body: string): void {
   logAction(`comment on PR #${prNumber}: ${body.split('\n')[0]}`)
   if (DRY_RUN) return
   gh(['pr', 'comment', String(prNumber), '--body', body])
+}
+
+const PR_RECENT_COMMENTS_QUERY = `
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(last: 10) {
+        nodes {
+          body
+        }
+      }
+    }
+  }
+}
+`.trim()
+
+function prHasConflictComment(prNumber: PrNumber, headOid: string): boolean {
+  const marker = `<!-- merge-queue:conflict head=${headOid} -->`
+  try {
+    const resp = ghJson<PrCommentsGraphQLResponse>([
+      'api',
+      'graphql',
+      '-f',
+      `query=${PR_RECENT_COMMENTS_QUERY}`,
+      '-F',
+      `owner=${OWNER}`,
+      '-F',
+      `name=${REPO_NAME}`,
+      '-F',
+      `number=${Number(prNumber)}`,
+    ])
+    if (resp.errors && resp.errors.length > 0) {
+      log(
+        `Warning: could not read recent comments for PR #${prNumber}: ${resp.errors.map((e) => e.message || 'GraphQL error').join('; ')}`,
+      )
+      return false
+    }
+    const nodes = resp.data?.repository?.pullRequest?.comments?.nodes || []
+    return nodes.some((node) => Boolean(node?.body?.includes(marker)))
+  } catch (err) {
+    log(`Warning: could not read recent comments for PR #${prNumber}: ${errorText(err).split('\n')[0]}`)
+    return false
+  }
+}
+
+function commentPreparingConflict(prNumber: PrNumber, headOid: string, detail: string): void {
+  const sha = headOid || 'unknown'
+  const marker = `<!-- merge-queue:conflict head=${sha} -->`
+  if (prHasConflictComment(prNumber, sha)) {
+    log(`Conflict comment already posted for PR #${prNumber} at head ${sha.slice(0, 7)}; skipping duplicate comment.`)
+    return
+  }
+  comment(
+    prNumber,
+    `${marker}\nRebase onto \`${TARGET_BRANCH}\` conflicted while holding the merge-queue transaction lock (\`${PREPARING_LABEL}\`).\n\n${detail}\n\nResolve the conflict locally and push to this branch while keeping \`${PROCESSING_LABEL}\`; remove \`${PREPARING_LABEL}\` once CI is green and ready to merge.`,
+  )
 }
 
 function enableAutoMerge(
@@ -901,6 +980,8 @@ async function syncBranchAndWatch(
   snap: PrSnapshot,
   depth = 0,
 ): Promise<'acted' | 'waiting' | 'evicted' | 'released' | 'merged'> {
+  const preparing = isPreparing(labelNamesOf(snap.labels))
+
   if (isForkPr(snap)) {
     const headDesc =
       snap.headRepository && snap.headRepositoryOwner
@@ -918,8 +999,8 @@ async function syncBranchAndWatch(
   }
 
   let autoMergeDisarmed = false
-  // Disarm auto-merge upfront whenever GitHub already flags BEHIND.
-  if (snap.autoMergeRequest && snap.mergeStateStatus === 'BEHIND') {
+  // Disarm auto-merge upfront whenever preparing (open transaction) or GitHub already flags BEHIND.
+  if (snap.autoMergeRequest && (preparing || snap.mergeStateStatus === 'BEHIND')) {
     if (!disableAutoMerge(prNumber)) {
       log(`Could not disable auto-merge on PR #${prNumber} before rebasing. Keeping claim so the next pass retries.`)
       return 'waiting'
@@ -932,6 +1013,12 @@ async function syncBranchAndWatch(
       disableAutoMerge(prNumber)
     }
     logAction(`rebase PR #${prNumber} (${snap.headRefName}) onto ${TARGET_BRANCH} and force-with-lease push`)
+    if (preparing) {
+      log(
+        `[dry-run] PR #${prNumber} carries "${PREPARING_LABEL}"; would hold transaction lock without merging or arming auto-merge.`,
+      )
+      return 'acted'
+    }
     if (!REQUIRE_CHECKS) {
       return await directMergePr(prNumber, snap.headRefOid, depth)
     }
@@ -967,6 +1054,17 @@ async function syncBranchAndWatch(
       log(`PR #${prNumber} is already up to date with ${TARGET_BRANCH} (skipping rebase).`)
       const mergeable = await resolveMergeable(prNumber, snap.mergeable)
       if (mergeable === 'CONFLICTING') {
+        if (preparing) {
+          log(
+            `Preparing PR #${prNumber} is reported CONFLICTING against \`${TARGET_BRANCH}\`. Keeping transaction lock (${PROCESSING_LABEL}) for in-place conflict resolution.`,
+          )
+          commentPreparingConflict(
+            prNumber,
+            oldHead,
+            `PR #${prNumber} is reported CONFLICTING against \`${TARGET_BRANCH}\` by GitHub.`,
+          )
+          return 'waiting'
+        }
         await evict(
           prNumber,
           `PR #${prNumber} is reported CONFLICTING against \`${TARGET_BRANCH}\` by GitHub. Resolve the conflict manually, then re-add \`${READY_LABEL}\`.`,
@@ -976,6 +1074,12 @@ async function syncBranchAndWatch(
           true,
         )
         return 'evicted'
+      }
+      if (preparing) {
+        log(
+          `PR #${prNumber} carries "${PREPARING_LABEL}" and is already up to date with ${TARGET_BRANCH}. Holding transaction lock without merging.`,
+        )
+        return 'waiting'
       }
       if (!REQUIRE_CHECKS) {
         return await directMergePr(prNumber, oldHead, depth)
@@ -1004,7 +1108,7 @@ async function syncBranchAndWatch(
     }
 
     git(tmpDir, ['checkout', '--quiet', '--detach', headRef])
-    const oldIds = patchIdsOfRange(tmpDir, targetRef, 'HEAD')
+    const oldIds = !preparing && VERIFY_PATCH_ID ? patchIdsOfRange(tmpDir, targetRef, 'HEAD') : null
 
     const rebaseRes = tryGit(tmpDir, ['rebase', targetRef])
     if (!rebaseRes.ok) {
@@ -1020,6 +1124,13 @@ async function syncBranchAndWatch(
         conflictFiles.length > 0
           ? `Conflicting files:\n${conflictFiles.map((file) => `- \`${file}\``).join('\n')}`
           : `Git rebase error: ${sanitizeSecret(rebaseRes.stderr || rebaseRes.stdout).split('\n')[0]}`
+      if (preparing) {
+        log(
+          `Rebase onto \`${TARGET_BRANCH}\` conflicted for preparing PR #${prNumber} (${oldHead.slice(0, 7)}). Keeping transaction lock (${PROCESSING_LABEL}) for in-place conflict resolution.`,
+        )
+        commentPreparingConflict(prNumber, oldHead, detail)
+        return 'waiting'
+      }
       await evict(
         prNumber,
         `Rebase onto \`${TARGET_BRANCH}\` conflicted.\n\n${detail}\n\nResolve the conflict locally, force-push your branch, and re-add \`${READY_LABEL}\`.`,
@@ -1032,21 +1143,23 @@ async function syncBranchAndWatch(
     }
 
     const newHead = git(tmpDir, ['rev-parse', 'HEAD'])
-    const newIds = patchIdsOfRange(tmpDir, targetRef, 'HEAD')
 
-    if (VERIFY_PATCH_ID && oldIds.patchId !== newIds.patchId && oldIds.patchIdU0 !== newIds.patchIdU0) {
-      log(
-        `Refusing to push PR #${prNumber}: rebase changed zero-context patch-id (${oldIds.patchId} -> ${newIds.patchId}, u0 ${oldIds.patchIdU0} -> ${newIds.patchIdU0}).`,
-      )
-      await evict(
-        prNumber,
-        `Rebase onto \`${TARGET_BRANCH}\` changed zero-context patch-id; re-verify/re-capture evidence on updated branch before re-queueing.\n\n- patch-id: \`${oldIds.patchId}\` -> \`${newIds.patchId}\`\n- patch-id (u0): \`${oldIds.patchIdU0}\` -> \`${newIds.patchIdU0}\``,
-        'patch_changed',
-        oldHead,
-        depth,
-        true,
-      )
-      return 'evicted'
+    if (!preparing && VERIFY_PATCH_ID && oldIds) {
+      const newIds = patchIdsOfRange(tmpDir, targetRef, 'HEAD')
+      if (oldIds.patchId !== newIds.patchId && oldIds.patchIdU0 !== newIds.patchIdU0) {
+        log(
+          `Refusing to push PR #${prNumber}: rebase changed zero-context patch-id (${oldIds.patchId} -> ${newIds.patchId}, u0 ${oldIds.patchIdU0} -> ${newIds.patchIdU0}).`,
+        )
+        await evict(
+          prNumber,
+          `Rebase onto \`${TARGET_BRANCH}\` changed zero-context patch-id; re-verify/re-capture evidence on updated branch before re-queueing.\n\n- patch-id: \`${oldIds.patchId}\` -> \`${newIds.patchId}\`\n- patch-id (u0): \`${oldIds.patchIdU0}\` -> \`${newIds.patchIdU0}\``,
+          'patch_changed',
+          oldHead,
+          depth,
+          true,
+        )
+        return 'evicted'
+      }
     }
 
     const pushRes = tryGit(
@@ -1062,6 +1175,12 @@ async function syncBranchAndWatch(
     if (!pushRes.ok) {
       const pushErr = sanitizeSecret(pushRes.stderr || pushRes.stdout)
       if (/stale info|rejected|non-fast-forward|fetch first/i.test(pushErr)) {
+        if (preparing) {
+          log(
+            `Force-with-lease push rejected for preparing PR #${prNumber} (branch moved concurrently). Keeping transaction lock (${PROCESSING_LABEL}) for next pass: ${pushErr.split('\n')[0]}`,
+          )
+          return 'waiting'
+        }
         log(
           `Force-with-lease push rejected for PR #${prNumber} (branch moved concurrently). Releasing claim for next pass: ${pushErr.split('\n')[0]}`,
         )
@@ -1089,9 +1208,21 @@ async function syncBranchAndWatch(
       }
     }
     if (!settled) {
+      const nextStep = preparing
+        ? 'holding transaction lock without merging'
+        : REQUIRE_CHECKS
+          ? 'arming auto-merge anyway'
+          : 'attempting direct merge anyway'
       log(
-        `Warning: GitHub headRefOid for PR #${prNumber} did not match ${newHead.slice(0, 7)} within ${(UPDATE_BRANCH_POLL_ATTEMPTS * UPDATE_BRANCH_POLL_INTERVAL_MS) / 1000}s; ${REQUIRE_CHECKS ? 'arming auto-merge anyway' : 'attempting direct merge anyway'}.`,
+        `Warning: GitHub headRefOid for PR #${prNumber} did not match ${newHead.slice(0, 7)} within ${(UPDATE_BRANCH_POLL_ATTEMPTS * UPDATE_BRANCH_POLL_INTERVAL_MS) / 1000}s; ${nextStep}.`,
       )
+    }
+
+    if (preparing) {
+      log(
+        `Rebased preparing PR #${prNumber} onto ${TARGET_BRANCH}: ${oldHead.slice(0, 7)} -> ${newHead.slice(0, 7)}. Holding transaction lock (${PREPARING_LABEL}); not merging.`,
+      )
+      return 'acted'
     }
 
     if (!REQUIRE_CHECKS) {
@@ -1134,7 +1265,7 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<Maintain
     return { outcome: 'idle' }
   }
 
-  const labelNames = (snap.labels || []).map((l) => l.name)
+  const labelNames = labelNamesOf(snap.labels)
   if (!labelNames.includes(READY_LABEL)) {
     log(`In-flight PR #${prNumber} no longer has \`${READY_LABEL}\`. Disarming auto-merge and advancing the queue.`)
     disableAutoMerge(prNumber)
@@ -1196,7 +1327,24 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<Maintain
     autoMergeRequest: status.autoMergeRequest,
   }
 
+  const preparing = isPreparing(labelNames)
+  if (preparing && updatedSnap.autoMergeRequest) {
+    disableAutoMerge(prNumber)
+    updatedSnap.autoMergeRequest = null
+  }
+
   if (mergeable === 'CONFLICTING' || status.mergeStateStatus === 'DIRTY') {
+    if (preparing) {
+      log(
+        `In-flight preparing PR #${prNumber} is CONFLICTING/DIRTY against \`${TARGET_BRANCH}\` (mergeable=${mergeable}, mergeStateStatus=${status.mergeStateStatus}). Keeping transaction lock (${PROCESSING_LABEL}) for in-place conflict resolution.`,
+      )
+      commentPreparingConflict(
+        prNumber,
+        updatedSnap.headRefOid,
+        `In-flight PR is CONFLICTING/DIRTY against \`${TARGET_BRANCH}\` (mergeable=${mergeable}, mergeStateStatus=${status.mergeStateStatus}).`,
+      )
+      return { outcome: 'waiting', snap: updatedSnap }
+    }
     await evict(
       prNumber,
       `In-flight PR became CONFLICTING/DIRTY against \`${TARGET_BRANCH}\` (mergeable=${mergeable}, mergeStateStatus=${status.mergeStateStatus}). Resolve the conflict manually, then re-add \`${READY_LABEL}\`.`,
@@ -1219,7 +1367,14 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<Maintain
       return { outcome: 'idle' }
     }
     if (syncOutcome === 'acted') return { outcome: 'acted', snap: updatedSnap }
-    // syncOutcome === 'waiting': git reported already up to date; fall through to check evaluation.
+    // syncOutcome === 'waiting': git reported already up to date (or preparing conflict); fall through.
+  }
+
+  if (preparing) {
+    log(
+      `In-flight PR #${prNumber} carries "${PREPARING_LABEL}" (head=${updatedSnap.headRefOid.slice(0, 7)}). Holding transaction lock without evaluating CI or merging.`,
+    )
+    return { outcome: 'waiting', snap: updatedSnap, rollup: null }
   }
 
   if (!REQUIRE_CHECKS) {
@@ -1441,7 +1596,7 @@ async function cleanup(): Promise<void> {
     return
   }
 
-  const labelNames = (snap.labels || []).map((l) => l.name)
+  const labelNames = labelNamesOf(snap.labels)
   const hasProcessing = labelNames.includes(PROCESSING_LABEL)
 
   if (EVENT_ACTION === 'closed') {
@@ -1457,6 +1612,12 @@ async function cleanup(): Promise<void> {
   }
 
   if (EVENT_ACTION === 'synchronize') {
+    if (isPreparing(labelNames)) {
+      log(
+        `Synchronize on preparing PR #${EVENT_PR_NUMBER} (head=${snap.headRefOid.slice(0, 7)}); keeping transaction lock (${PROCESSING_LABEL}).`,
+      )
+      return
+    }
     log(`Synchronize on in-flight PR #${EVENT_PR_NUMBER}; head is ${snap.headRefOid.slice(0, 7)}.`)
     if (DRY_RUN) return
     const blockLabel = findBlockLabel(snap.labels, BLOCK_LABELS)
@@ -1473,6 +1634,11 @@ async function cleanup(): Promise<void> {
     } else {
       log(`PR #${EVENT_PR_NUMBER} labeled with non-blocking label; keeping claim.`)
     }
+    return
+  }
+
+  if (EVENT_ACTION === 'unlabeled' && labelNames.includes(READY_LABEL)) {
+    log(`PR #${EVENT_PR_NUMBER} still carries "${READY_LABEL}" after unlabeled event; keeping claim.`)
     return
   }
 
@@ -1497,8 +1663,39 @@ async function watchdog(): Promise<void> {
     return
   }
 
-  const claimedAt = getClaimedAt(inFlight.number, result.rollup?.committedDate ?? null, result.snap.createdAt)
+  const preparing = isPreparing(labelNamesOf(result.snap.labels))
+  let committedDate = result.rollup?.committedDate ?? null
+  if (preparing && !committedDate) {
+    try {
+      committedDate = readCommitRollup(result.snap.headRefOid).committedDate
+    } catch (err) {
+      log(
+        `Warning: could not read head commit date for PR #${inFlight.number} (${result.snap.headRefOid.slice(0, 7)}): ${errorText(err).split('\n')[0]}. Using processing_label/createdAt.`,
+      )
+    }
+  }
+
+  const claimedAt = getClaimedAt(inFlight.number, committedDate, result.snap.createdAt)
   const elapsedMinutes = (Date.now() - Date.parse(claimedAt)) / 60000
+
+  if (preparing) {
+    if (Number.isFinite(elapsedMinutes) && elapsedMinutes < STALE_AFTER_MINUTES) {
+      log(
+        `Preparing PR #${inFlight.number} has been active for ${Math.max(0, Math.round(elapsedMinutes))}m (since ${claimedAt}), under the ${STALE_AFTER_MINUTES}m transaction lease timeout.`,
+      )
+      return
+    }
+    await evict(
+      inFlight.number,
+      `Transaction lease timed out after ${Math.max(0, Math.round(elapsedMinutes))} minutes without activity (limit ${STALE_AFTER_MINUTES}m, last activity ${claimedAt}) while holding \`${PREPARING_LABEL}\`. Re-add \`${READY_LABEL}\` when ready to start a new transaction.`,
+      'stale-transaction',
+      result.snap.headRefOid,
+      0,
+      true,
+    )
+    return
+  }
+
   if (Number.isFinite(elapsedMinutes) && elapsedMinutes <= STALE_AFTER_MINUTES) {
     log(
       `PR #${inFlight.number} has been in flight for ${Math.max(0, Math.round(elapsedMinutes))}m (since ${claimedAt}), under the ${STALE_AFTER_MINUTES}m threshold.`,

@@ -61,6 +61,7 @@ export interface FakePr {
   views?: number
   viewError?: string
   viewErrorAfter?: number
+  comments?: string[]
   [key: string]: unknown
 }
 
@@ -203,8 +204,29 @@ if (args[0] === 'api' && args[1] === '--help') {
 }
 
 if (args[0] === 'api' && args[1] === 'graphql') {
-  scenario.graphqlTokens = [...(scenario.graphqlTokens || []), process.env.GH_TOKEN || '']
   const vars = parseGraphqlVars()
+  if (vars.number && !vars.sha) {
+    const num = Number(vars.number)
+    const item = (scenario.prs || []).find((candidate) => candidate.number === num)
+    if (!item) {
+      ok({ data: { repository: { pullRequest: null } } })
+    }
+    const seeded = (item.comments || []).map((body) => ({ body }))
+    const posted = (scenario.comments || []).filter((c) => c.pr === num).map((c) => ({ body: c.body }))
+    const all = [...seeded, ...posted].slice(-10)
+    ok({
+      data: {
+        repository: {
+          pullRequest: {
+            comments: {
+              nodes: all,
+            },
+          },
+        },
+      },
+    })
+  }
+  scenario.graphqlTokens = [...(scenario.graphqlTokens || []), process.env.GH_TOKEN || '']
   const sha = vars.sha || ''
   const cursor = vars.cursor || ''
   const item = (scenario.prs || []).find((candidate) => {
