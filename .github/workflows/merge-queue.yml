@@ -76,16 +76,15 @@ on:
         description: 'Optional GitHub App private key paired with merge_queue_app_id.'
         required: false
 
-concurrency:
-  group: merge-queue-${{ github.repository }}
-  cancel-in-progress: false
-
 jobs:
   dequeue:
     if: >
       github.event_name == 'push' ||
       (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == inputs.ready_label) ||
       (github.event_name == 'pull_request' && github.event.action == 'unlabeled' && github.event.label.name == inputs.preparing_label)
+    concurrency:
+      group: merge-queue-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: ${{ inputs.runs_on }}
     permissions:
       contents: write
@@ -137,6 +136,9 @@ jobs:
 
   check-completion:
     if: github.event_name == 'workflow_run'
+    concurrency:
+      group: merge-queue-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: ${{ inputs.runs_on }}
     permissions:
       contents: write
@@ -196,6 +198,9 @@ jobs:
         (github.event.action == 'unlabeled' && github.event.label.name == inputs.ready_label) ||
         (github.event.action == 'labeled' && github.event.label.name != inputs.ready_label && github.event.label.name != inputs.processing_label && github.event.label.name != inputs.preparing_label)
       )
+    concurrency:
+      group: merge-queue-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: ${{ inputs.runs_on }}
     permissions:
       contents: write
@@ -249,6 +254,9 @@ jobs:
 
   watchdog:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    concurrency:
+      group: merge-queue-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: ${{ inputs.runs_on }}
     permissions:
       contents: write
