@@ -80,8 +80,8 @@ jobs:
   dequeue:
     if: >
       github.event_name == 'push' ||
-      (github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == inputs.ready_label) ||
-      (github.event_name == 'pull_request' && github.event.action == 'unlabeled' && github.event.label.name == inputs.preparing_label)
+      ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.action == 'labeled' && github.event.label.name == inputs.ready_label) ||
+      ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.action == 'unlabeled' && github.event.label.name == inputs.preparing_label)
     concurrency:
       group: merge-queue-${{ github.repository }}
       cancel-in-progress: false
@@ -190,7 +190,7 @@ jobs:
 
   cleanup:
     if: >
-      github.event_name == 'pull_request' &&
+      (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') &&
       contains(github.event.pull_request.labels.*.name, inputs.processing_label) &&
       (
         github.event.action == 'closed' ||
