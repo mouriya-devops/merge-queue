@@ -61,7 +61,8 @@ export interface FakePr {
   views?: number
   viewError?: string
   viewErrorAfter?: number
-  comments?: string[]
+  comments?: Array<string | { body: string; createdAt?: string }>
+  commentsError?: string
   [key: string]: unknown
 }
 
@@ -81,7 +82,7 @@ export interface FakeScenario {
   enableMergeError?: string
   directMergeError?: string
   rerunError?: string
-  comments?: Array<{ pr: number; body: string }>
+  comments?: Array<{ pr: number; body: string; createdAt?: string }>
   mergeOps?: Array<{ pr: number; args: string[] }>
   reruns?: Array<{ id: string; token: string }>
   graphqlTokens?: string[]
@@ -211,9 +212,14 @@ if (args[0] === 'api' && args[1] === 'graphql') {
     if (!item) {
       ok({ data: { repository: { pullRequest: null } } })
     }
-    const seeded = (item.comments || []).map((body) => ({ body }))
-    const posted = (scenario.comments || []).filter((c) => c.pr === num).map((c) => ({ body: c.body }))
-    const all = [...seeded, ...posted].slice(-10)
+    if (item.commentsError) fail(item.commentsError)
+    const seeded = (item.comments || []).map((entry) =>
+      typeof entry === 'string' ? { body: entry, createdAt: null } : { body: entry.body, createdAt: entry.createdAt ?? null },
+    )
+    const posted = (scenario.comments || [])
+      .filter((c) => c.pr === num)
+      .map((c) => ({ body: c.body, createdAt: c.createdAt ?? null }))
+    const all = [...seeded, ...posted].slice(-20)
     ok({
       data: {
         repository: {
