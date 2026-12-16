@@ -6,7 +6,7 @@ Stateless, rebase-based GitHub Actions merge queue with 2-phase transaction lock
 
 - **2-phase transactional lock (`preparing_label`)**: A PR enters the queue with both `ready_label` and `preparing_label` (`merge-queue: preparing`) to acquire an exclusive FIFO transaction lock on `target_branch` before fixing CI or capturing evidence:
   - **Acquire & auto-rebase**: When dequeued, the queue attaches `processing_label` and immediately rebases the PR onto latest `target_branch` (`git rebase` + `git push --force-with-lease`), skipping `verify_patch_id` (`u0`) and never merging or arming `--auto`.
-  - **In-transaction resilience**: While `preparing_label` stays on the in-flight PR, CI failures (`check-completion`) do not evict, `synchronize` pushes keep `processing_label`, advances to `target_branch` auto-rebase the branch in place, and rebase/merge conflicts abort cleanly while keeping `processing_label` and posting a deduplicated `<!-- merge-queue:conflict head=<sha> -->` comment listing conflicting files.
+  - **In-transaction resilience & conflict release**: While `preparing_label` stays on the in-flight PR, CI failures (`check-completion`) do not evict, `synchronize` pushes keep `processing_label`, and clean advances to `target_branch` auto-rebase the branch in place. If rebase onto `target_branch` conflicts (or GitHub reports `CONFLICTING`/`DIRTY`), the queue aborts cleanly, posts a deduplicated `<!-- merge-queue:conflict head=<sha> -->` comment listing conflicting files, releases `processing_label`, removes `ready_label`, adds `requires_action_label` (preserving `preparing_label` so re-adding `ready_label` after resolving conflicts cleanly re-enters transaction mode without accidental direct merge), and immediately dequeues the next healthy PR.
   - **Commit**: Removing `preparing_label` triggers `dequeue` while `processing_label` is still held — the queue verifies git ancestry (enforcing `verify_patch_id` / `u0` if `target_branch` moved), merges (via `--auto` or direct merge), and immediately dequeues & auto-rebases the next PR.
   - **Rollback & lease timeout**: Closing the PR or removing `ready_label` releases `processing_label` and advances the queue immediately; if no activity (`max(processing_label time, head commit committedDate)`) occurs for `>= stale_after_minutes`, the watchdog evicts the timed-out transaction (`reason=stale-transaction`) and dequeues the next PR.
   - **Plain PRs**: PRs labeled with `ready_label` without `preparing_label` auto-commit in a single phase.
@@ -21,7 +21,7 @@ Stateless, rebase-based GitHub Actions merge queue with 2-phase transaction lock
 - **Check evaluation & checkless repos**: By default (`require_checks: true`), evaluates all CheckRuns and StatusContexts on `headRefOid` via GraphQL `statusCheckRollup.contexts` (using `github.token`), ignoring names matching `ignore_check_prefixes` (default `evidence/`), and refuses direct-merge fallback when zero non-ignored checks are reported so a rebase can never race ahead of CI registration. Set `require_checks: false` for checkless or GitHub Free private repositories (where branch protection and `allow_auto_merge` are unavailable) to skip `--auto` and direct-merge immediately after commit/rebase + `u0` verification.
 - **Machine-readable markers**:
   - Eviction comments prepend `<!-- merge-queue:evicted head=<headRefOid> reason=<conflict|patch_changed|checks_failed|checks_cancelled|stale|stale-transaction|fork_pr|review_blocked|update_failed> -->`.
-  - In-transaction conflict comments prepend `<!-- merge-queue:conflict head=<headRefOid> -->` (deduplicated per head SHA).
+  - Transaction conflict comments prepend `<!-- merge-queue:conflict head=<headRefOid> -->` (deduplicated per head SHA; releases `processing_label`, removes `ready_label`, adds `requires_action_label`, and preserves `preparing_label`).
 - **Zero runtime dependencies**: Runs straight from `.ts` source via Node 22+ native type stripping.
 
 ## Caller Workflow Example
@@ -34,7 +34,7 @@ name: Merge Queue
 on:
   push:
     branches: [main]
-  pull_request:
+  pull_request_target:
     types: [labeled, unlabeled, closed, synchronize]
   workflow_run:
     workflows: [PR Check]
@@ -64,6 +64,8 @@ jobs:
       # merge_queue_token: ${{ secrets.MERGE_QUEUE_TOKEN }}
 ```
 
+> **Why `pull_request_target`?** GitHub Actions silently skips `on: pull_request` workflows whenever a PR has merge conflicts (`mergeable=CONFLICTING` / unable to construct `refs/pull/<n>/merge`), leaving conflicting PRs stuck in the queue until an unrelated event fires. This reusable workflow is safe under `pull_request_target` because it never checks out or executes untrusted PR code — it only runs `mouriya-devops/merge-queue/actions/merge-queue@main` to call GitHub APIs and perform isolated git rebase operations on same-repository branches (immediately evicting fork PRs). The reusable workflow also accepts `pull_request` events for backward compatibility.
+>
 > Filter `workflow_run.workflows` to your primary CI workflow(s) (e.g. `[PR Check]`) rather than forwarding every workflow completion; the `schedule` watchdog handles missed or slow events.
 
 ## Prerequisites
