@@ -32,9 +32,8 @@ inputs:
     description: >
       Optional label marking an open transaction: while present on the in-flight
       PR, the queue holds the lock and rebases onto target_branch without
-      merging, skips patch-id/u0 checks, and keeps the lock across CI failures
-      and synchronize pushes until removed (releasing the lock and marking
-      action-required on rebase conflicts so other queued PRs proceed).
+      merging, skips patch-id/u0 checks, and keeps the lock across CI failures,
+      synchronize pushes, and rebase conflicts until removed (or lease timeout).
     required: false
     default: 'merge-queue: preparing'
   requires_action_label:
@@ -76,7 +75,8 @@ inputs:
   stale_after_minutes:
     description: >
       Watchdog budget in minutes since max(processing_label time, head commit
-      committedDate) before soft-requeueing pending checks or evicting stuck PRs.
+      committedDate, and for preparing PRs the latest <!-- merge-queue:keepalive -->
+      comment time) before soft-requeueing pending checks or evicting stuck PRs.
     required: false
     default: '90'
   max_check_reruns:
