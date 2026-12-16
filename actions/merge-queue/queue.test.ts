@@ -1754,7 +1754,146 @@ test('preparing: CI failures and synchronize keep transaction lock; main hotfix 
   }
 })
 
-test('preparing: rebase conflict keeps lock, posts deduplicated conflict comment with files, and does not dequeue PR #2', () => {
+test('preparing: rebase conflict releases lock, marks action-required while keeping preparing, deduplicates comment, dequeues PR #2, and allows clean re-entry after resolution', () => {
+  const fix = createGitFixture()
+  try {
+    // PR 1 edits base.txt line 1
+    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'base.txt'), 'L1-feat\nL2\nL3\nL4\nL5\nL6\nL7\n')
+    git(fix.workDir, ['commit', '-am', 'feat-1 edits L1', '--quiet'])
+    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
+    const oldHead1 = fix.headOf('feat-1')
+
+    // PR 2 branches from initial main on unrelated file (will need rebase onto latest main)
+    git(fix.workDir, ['checkout', '-b', 'feat-2', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'pr2.txt'), 'pr2\n')
+    git(fix.workDir, ['add', 'pr2.txt'])
+    git(fix.workDir, ['commit', '-m', 'pr2', '--quiet'])
+    git(fix.workDir, ['push', '-u', 'origin', 'feat-2', '--quiet'])
+    const oldHead2 = fix.headOf('feat-2')
+
+    // main also edits base.txt line 1 -> conflict with PR 1, clean for PR 2
+    git(fix.workDir, ['checkout', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'base.txt'), 'L1-main\nL2\nL3\nL4\nL5\nL6\nL7\n')
+    git(fix.workDir, ['commit', '-am', 'main edits L1', '--quiet'])
+    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
+    const mainHead = fix.headOf('main')
+
+    const nowIso = new Date().toISOString()
+
+    // 1) First dequeue: PR 1 hits rebase conflict -> aborts, does NOT push, releases lock, removes ready,
+    //    adds action-required, KEEPS preparing, posts conflict comment with files, and immediately dequeues & rebases PR 2!
+    const first = run(
+      'dequeue',
+      {
+        gitBareRepo: fix.bareDir,
+        prs: [
+          pr(1, {
+            headRefName: 'feat-1',
+            headRefOid: oldHead1,
+            labels: [{ name: READY }, { name: PREPARING }],
+            committedDate: nowIso,
+            timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T00:00:00Z' }],
+          }),
+          pr(2, {
+            headRefName: 'feat-2',
+            headRefOid: oldHead2,
+            labels: [{ name: READY }, { name: PREPARING }],
+            timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T01:00:00Z' }],
+          }),
+        ],
+      },
+      { MQ_REQUIRE_CHECKS: 'false' },
+    )
+    assertOk(first, /Releasing transaction lock.*for conflicting preparing PR #1/)
+    assert.equal(fix.headOf('feat-1'), oldHead1)
+    assert.deepEqual(labelsOf(first.scenario, 1), [PREPARING, ACTION_REQUIRED])
+    assert.equal(first.scenario.prs?.[0]?.state, 'OPEN')
+    assert.equal(first.scenario.comments?.length, 1)
+    assert.match(
+      first.scenario.comments?.[0]?.body || '',
+      new RegExp(`^<!-- merge-queue:conflict head=${oldHead1} -->`),
+    )
+    assert.match(first.scenario.comments?.[0]?.body || '', /- `base\.txt`/)
+
+    // PR 2 was immediately dequeued and auto-rebased onto main in preparing mode (never merged!)
+    assert.ok(labelsOf(first.scenario, 2).includes(PROCESSING))
+    assert.ok(labelsOf(first.scenario, 2).includes(PREPARING))
+    assert.ok(labelsOf(first.scenario, 2).includes(READY))
+    assert.equal(first.scenario.prs?.[1]?.state, 'OPEN')
+    const newHead2 = fix.headOf('feat-2')
+    assert.notEqual(newHead2, oldHead2)
+    assert.deepEqual(git(fix.bareDir, ['rev-list', '--parents', '-n', '1', newHead2]).split(' ').slice(1), [mainHead])
+
+    // 2) Re-adding ready to PR 1 at the same conflicting head deduplicates the comment, still releases lock, and dequeues PR 3
+    git(fix.workDir, ['checkout', '-b', 'feat-3', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'pr3.txt'), 'pr3\n')
+    git(fix.workDir, ['add', 'pr3.txt'])
+    git(fix.workDir, ['commit', '-m', 'pr3', '--quiet'])
+    git(fix.workDir, ['push', '-u', 'origin', 'feat-3', '--quiet'])
+    const head3 = fix.headOf('feat-3')
+
+    const second = run('dequeue', {
+      gitBareRepo: fix.bareDir,
+      comments: first.scenario.comments,
+      prs: [
+        pr(1, {
+          headRefName: 'feat-1',
+          headRefOid: oldHead1,
+          labels: [{ name: PREPARING }, { name: ACTION_REQUIRED }, { name: READY }],
+          timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T00:00:00Z' }],
+        }),
+        pr(3, {
+          headRefName: 'feat-3',
+          headRefOid: head3,
+          labels: [{ name: READY }, { name: PREPARING }],
+          timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T02:00:00Z' }],
+        }),
+      ],
+    })
+    assertOk(second, /Conflict comment already posted for PR #1.*skipping duplicate comment/)
+    assert.equal(second.scenario.comments?.length, 1)
+    assert.deepEqual(labelsOf(second.scenario, 1), [PREPARING, ACTION_REQUIRED])
+    assert.ok(labelsOf(second.scenario, 3).includes(PROCESSING))
+    assert.ok(labelsOf(second.scenario, 3).includes(PREPARING))
+
+    // 3) Author resolves conflict locally, force-pushes feat-1 onto main, and re-adds ready (preparing still intact):
+    //    PR 1 cleanly re-enters transaction mode and holds lock WITHOUT direct-merging (even with require_checks=false)!
+    git(fix.workDir, ['checkout', 'feat-1', '--quiet'])
+    git(fix.workDir, ['reset', '--hard', 'main', '--quiet'])
+    writeFileSync(join(fix.workDir, 'base.txt'), 'L1-main-and-feat\nL2\nL3\nL4\nL5\nL6\nL7\n')
+    git(fix.workDir, ['commit', '-am', 'feat-1 resolved on main', '--quiet'])
+    git(fix.workDir, ['push', '--force', 'origin', 'feat-1', '--quiet'])
+    const resolvedHead1 = fix.headOf('feat-1')
+    assert.notEqual(resolvedHead1, oldHead1)
+
+    const reentry = run(
+      'dequeue',
+      {
+        gitBareRepo: fix.bareDir,
+        comments: second.scenario.comments,
+        prs: [
+          pr(1, {
+            headRefName: 'feat-1',
+            headRefOid: resolvedHead1,
+            labels: [{ name: PREPARING }, { name: READY }],
+          }),
+        ],
+      },
+      { MQ_REQUIRE_CHECKS: 'false' },
+    )
+    assertOk(reentry, /already up to date with main\. Holding transaction lock without merging/)
+    assert.equal(reentry.scenario.prs?.[0]?.state, 'OPEN')
+    assert.ok(labelsOf(reentry.scenario, 1).includes(PROCESSING))
+    assert.ok(labelsOf(reentry.scenario, 1).includes(PREPARING))
+    assert.ok(labelsOf(reentry.scenario, 1).includes(READY))
+    assert.equal(reentry.scenario.mergeOps, undefined)
+  } finally {
+    fix.cleanup()
+  }
+})
+
+test('preparing: maintainInFlight (watchdog DIRTY and push-main rebase conflict) and ancestor-CONFLICTING release lock and dequeue PR #2', () => {
   const fix = createGitFixture()
   try {
     // PR 1 edits base.txt line 1
@@ -1770,7 +1909,7 @@ test('preparing: rebase conflict keeps lock, posts deduplicated conflict comment
     git(fix.workDir, ['commit', '-am', 'main edits L1', '--quiet'])
     git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
 
-    // PR 2 is clean and waiting in FIFO queue
+    // PR 2 is healthy and waiting
     git(fix.workDir, ['checkout', '-b', 'feat-2', 'main', '--quiet'])
     writeFileSync(join(fix.workDir, 'pr2.txt'), 'pr2\n')
     git(fix.workDir, ['add', 'pr2.txt'])
@@ -1778,21 +1917,18 @@ test('preparing: rebase conflict keeps lock, posts deduplicated conflict comment
     git(fix.workDir, ['push', '-u', 'origin', 'feat-2', '--quiet'])
     const head2 = fix.headOf('feat-2')
 
-    const nowIso = new Date().toISOString()
-
-    // First dequeue: acquires lock, hits rebase conflict, aborts, KEEPS lock, posts conflict marker, does NOT dequeue PR 2
-    const first = run('dequeue', {
+    // Case A: In-flight preparing PR becomes CONFLICTING/DIRTY -> watchdog releases lock, keeps preparing, posts marker, dequeues PR 2
+    const watchdogDirty = run('watchdog', {
       gitBareRepo: fix.bareDir,
       prs: [
         pr(1, {
           headRefName: 'feat-1',
           headRefOid: oldHead1,
-          labels: [{ name: READY }, { name: PREPARING }],
-          committedDate: nowIso,
-          timeline: [
-            { event: 'labeled', label: { name: READY }, created_at: '2026-01-01T00:00:00Z' },
-            { event: 'labeled', label: { name: PROCESSING }, created_at: nowIso },
-          ],
+          labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
+          mergeable: 'CONFLICTING',
+          mergeStateStatus: 'DIRTY',
+          committedDate: '2020-01-01T00:00:00Z',
+          timeline: [{ event: 'labeled', label: { name: PROCESSING }, created_at: '2020-01-01T00:00:00Z' }],
         }),
         pr(2, {
           headRefName: 'feat-2',
@@ -1801,38 +1937,73 @@ test('preparing: rebase conflict keeps lock, posts deduplicated conflict comment
         }),
       ],
     })
-    assertOk(first, /Keeping transaction lock.*for in-place conflict resolution/)
-    assert.equal(fix.headOf('feat-1'), oldHead1)
-    assert.ok(labelsOf(first.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(first.scenario, 1).includes(READY))
-    assert.ok(!labelsOf(first.scenario, 1).includes(ACTION_REQUIRED))
-    assert.ok(!labelsOf(first.scenario, 2).includes(PROCESSING))
-    assert.equal(first.scenario.comments?.length, 1)
+    assertOk(watchdogDirty, /Releasing transaction lock.*for conflicting preparing PR #1/)
+    assert.match(watchdogDirty.stdout, /outcome=idle/)
+    assert.deepEqual(labelsOf(watchdogDirty.scenario, 1), [PREPARING, ACTION_REQUIRED])
+    assert.equal(watchdogDirty.scenario.comments?.length, 1)
     assert.match(
-      first.scenario.comments?.[0]?.body || '',
+      watchdogDirty.scenario.comments?.[0]?.body || '',
       new RegExp(`^<!-- merge-queue:conflict head=${oldHead1} -->`),
     )
-    assert.match(first.scenario.comments?.[0]?.body || '', /- `base\.txt`/)
+    assert.ok(labelsOf(watchdogDirty.scenario, 2).includes(PROCESSING))
+    assert.ok(labelsOf(watchdogDirty.scenario, 2).includes(PREPARING))
 
-    // Second run (dequeue again at same head) MUST deduplicate comment and still keep lock
-    const second = run('dequeue', first.scenario)
-    assertOk(second, /Conflict comment already posted for PR #1.*skipping duplicate comment/)
-    assert.equal(second.scenario.comments?.length, 1)
-    assert.ok(labelsOf(second.scenario, 1).includes(PROCESSING))
-    assert.ok(!labelsOf(second.scenario, 2).includes(PROCESSING))
+    // Case B: In-flight preparing PR with lagging GitHub status (CLEAN) hit by push: main -> dequeue maintains in-flight,
+    //         attempts git rebase, hits conflict on base.txt, releases lock, posts files, and dequeues PR 2
+    const pushMainConflict = run('dequeue', {
+      gitBareRepo: fix.bareDir,
+      prs: [
+        pr(1, {
+          headRefName: 'feat-1',
+          headRefOid: oldHead1,
+          labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
+          mergeable: 'MERGEABLE',
+          mergeStateStatus: 'CLEAN',
+        }),
+        pr(2, {
+          headRefName: 'feat-2',
+          headRefOid: head2,
+          labels: [{ name: READY }, { name: PREPARING }],
+        }),
+      ],
+    })
+    assertOk(pushMainConflict, /Releasing transaction lock.*for conflicting preparing PR #1/)
+    assert.deepEqual(labelsOf(pushMainConflict.scenario, 1), [PREPARING, ACTION_REQUIRED])
+    assert.match(
+      pushMainConflict.scenario.comments?.[0]?.body || '',
+      new RegExp(`^<!-- merge-queue:conflict head=${oldHead1} -->`),
+    )
+    assert.match(pushMainConflict.scenario.comments?.[0]?.body || '', /- `base\.txt`/)
+    assert.ok(labelsOf(pushMainConflict.scenario, 2).includes(PROCESSING))
 
-    // Watchdog on DIRTY preparing PR within lease timeout ALSO deduplicates comment and keeps lock
-    const dirtyScenario: FakeScenario = {
-      ...second.scenario,
-      prs: second.scenario.prs?.map((item) =>
-        item.number === 1 ? { ...item, mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' } : item,
-      ),
-    }
-    const third = run('watchdog', dirtyScenario)
-    assertOk(third, /skipping duplicate comment/)
-    assert.equal(third.scenario.comments?.length, 1)
-    assert.ok(labelsOf(third.scenario, 1).includes(PROCESSING))
-    assert.ok(!labelsOf(third.scenario, 2).includes(PROCESSING))
+    // Case C: Already-ancestor preparing PR reported CONFLICTING by GitHub -> releases lock, keeps preparing, dequeues PR 2
+    const ancestorConflict = run('dequeue', {
+      gitBareRepo: fix.bareDir,
+      prs: [
+        pr(1, {
+          headRefName: 'feat-2', // already based on main!
+          headRefOid: head2,
+          labels: [{ name: READY }, { name: PREPARING }],
+          mergeable: 'UNKNOWN',
+          mergeableSequence: ['CONFLICTING'],
+          timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T00:00:00Z' }],
+        }),
+        pr(2, {
+          headRefName: 'feat-2',
+          headRefOid: head2,
+          labels: [{ name: READY }, { name: PREPARING }],
+          mergeable: 'MERGEABLE',
+          timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T01:00:00Z' }],
+        }),
+      ],
+    })
+    assertOk(ancestorConflict, /Releasing transaction lock.*for conflicting preparing PR #1/)
+    assert.deepEqual(labelsOf(ancestorConflict.scenario, 1), [PREPARING, ACTION_REQUIRED])
+    assert.match(
+      ancestorConflict.scenario.comments?.[0]?.body || '',
+      new RegExp(`^<!-- merge-queue:conflict head=${head2} -->`),
+    )
+    assert.ok(labelsOf(ancestorConflict.scenario, 2).includes(PROCESSING))
   } finally {
     fix.cleanup()
   }
