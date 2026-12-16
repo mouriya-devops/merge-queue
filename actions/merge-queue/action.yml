@@ -32,8 +32,9 @@ inputs:
     description: >
       Optional label marking an open transaction: while present on the in-flight
       PR, the queue holds the lock and rebases onto target_branch without
-      merging, skips patch-id/u0 checks, and keeps the lock across CI failures,
-      synchronize pushes, and rebase conflicts until removed.
+      merging, skips patch-id/u0 checks, and keeps the lock across CI failures
+      and synchronize pushes until removed (releasing the lock and marking
+      action-required on rebase conflicts so other queued PRs proceed).
     required: false
     default: 'merge-queue: preparing'
   requires_action_label:

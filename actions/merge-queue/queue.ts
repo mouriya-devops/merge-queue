@@ -539,7 +539,7 @@ function commentPreparingConflict(prNumber: PrNumber, headOid: string, detail: s
   }
   comment(
     prNumber,
-    `${marker}\nRebase onto \`${TARGET_BRANCH}\` conflicted while holding the merge-queue transaction lock (\`${PREPARING_LABEL}\`).\n\n${detail}\n\nResolve the conflict locally and push to this branch while keeping \`${PROCESSING_LABEL}\`; remove \`${PREPARING_LABEL}\` once CI is green and ready to merge.`,
+    `${marker}\nRebase onto \`${TARGET_BRANCH}\` conflicted for this \`${PREPARING_LABEL}\` transaction. Released \`${PROCESSING_LABEL}\`, removed \`${READY_LABEL}\`, and added \`${REQUIRES_ACTION_LABEL}\` so other queued PRs can proceed (\`${PREPARING_LABEL}\` is preserved).\n\n${detail}\n\nResolve the conflict locally, force-push your branch, and re-add \`${READY_LABEL}\` to re-enter the transaction queue.`,
   )
 }
 
@@ -863,6 +863,34 @@ async function evict(
   }
 }
 
+async function evictPreparingConflict(
+  prNumber: PrNumber,
+  headRefOid: string,
+  detail: string,
+  depth = 0,
+  chainDequeue = true,
+): Promise<void> {
+  log(
+    `Releasing transaction lock (${PROCESSING_LABEL}) for conflicting preparing PR #${prNumber}: ${detail.split('\n')[0]}`,
+  )
+  disableAutoMerge(prNumber)
+  removeLabel(prNumber, READY_LABEL)
+  removeLabel(prNumber, PROCESSING_LABEL)
+  addLabel(prNumber, REQUIRES_ACTION_LABEL)
+  let sha = headRefOid
+  if (!sha && !DRY_RUN) {
+    try {
+      sha = ghJson<{ headRefOid: string }>(['pr', 'view', String(prNumber), '--json', 'headRefOid']).headRefOid
+    } catch {
+      sha = ''
+    }
+  }
+  commentPreparingConflict(prNumber, sha, detail)
+  if (chainDequeue) {
+    await dequeue(depth + 1, String(prNumber))
+  }
+}
+
 async function releaseBlocked(
   prNumber: PrNumber,
   blockLabel: string,
@@ -1055,15 +1083,14 @@ async function syncBranchAndWatch(
       const mergeable = await resolveMergeable(prNumber, snap.mergeable)
       if (mergeable === 'CONFLICTING') {
         if (preparing) {
-          log(
-            `Preparing PR #${prNumber} is reported CONFLICTING against \`${TARGET_BRANCH}\`. Keeping transaction lock (${PROCESSING_LABEL}) for in-place conflict resolution.`,
-          )
-          commentPreparingConflict(
+          await evictPreparingConflict(
             prNumber,
             oldHead,
             `PR #${prNumber} is reported CONFLICTING against \`${TARGET_BRANCH}\` by GitHub.`,
+            depth,
+            true,
           )
-          return 'waiting'
+          return 'evicted'
         }
         await evict(
           prNumber,
@@ -1125,11 +1152,8 @@ async function syncBranchAndWatch(
           ? `Conflicting files:\n${conflictFiles.map((file) => `- \`${file}\``).join('\n')}`
           : `Git rebase error: ${sanitizeSecret(rebaseRes.stderr || rebaseRes.stdout).split('\n')[0]}`
       if (preparing) {
-        log(
-          `Rebase onto \`${TARGET_BRANCH}\` conflicted for preparing PR #${prNumber} (${oldHead.slice(0, 7)}). Keeping transaction lock (${PROCESSING_LABEL}) for in-place conflict resolution.`,
-        )
-        commentPreparingConflict(prNumber, oldHead, detail)
-        return 'waiting'
+        await evictPreparingConflict(prNumber, oldHead, detail, depth, true)
+        return 'evicted'
       }
       await evict(
         prNumber,
@@ -1335,15 +1359,14 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<Maintain
 
   if (mergeable === 'CONFLICTING' || status.mergeStateStatus === 'DIRTY') {
     if (preparing) {
-      log(
-        `In-flight preparing PR #${prNumber} is CONFLICTING/DIRTY against \`${TARGET_BRANCH}\` (mergeable=${mergeable}, mergeStateStatus=${status.mergeStateStatus}). Keeping transaction lock (${PROCESSING_LABEL}) for in-place conflict resolution.`,
-      )
-      commentPreparingConflict(
+      await evictPreparingConflict(
         prNumber,
         updatedSnap.headRefOid,
         `In-flight PR is CONFLICTING/DIRTY against \`${TARGET_BRANCH}\` (mergeable=${mergeable}, mergeStateStatus=${status.mergeStateStatus}).`,
+        depth,
+        true,
       )
-      return { outcome: 'waiting', snap: updatedSnap }
+      return { outcome: 'idle' }
     }
     await evict(
       prNumber,
@@ -1367,7 +1390,7 @@ async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<Maintain
       return { outcome: 'idle' }
     }
     if (syncOutcome === 'acted') return { outcome: 'acted', snap: updatedSnap }
-    // syncOutcome === 'waiting': git reported already up to date (or preparing conflict); fall through.
+    // syncOutcome === 'waiting': git reported already up to date (or concurrent push); fall through.
   }
 
   if (preparing) {
