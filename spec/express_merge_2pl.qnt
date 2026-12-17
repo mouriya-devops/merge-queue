@@ -12,17 +12,22 @@
 //       * Path 2 (requireChecks = true): asynchronous yield to Tier-1 (wasProcessing +
 //         preparing + ready), ExpressBug runs checks and merges, Tier-1 restores before Tier-2
 //         without causing high-order 2PL lock release
-//   - Zero-context patch-id (u0) conservation and eviction/replay recovery loop
+//   - Zero-context patch-id (u0) conservation and eviction/replay recovery loop:
+//       * merge-queue NEVER reads ghost u0Verified (only tally owns u0Verified)
+//       * 2-step async commit (regularPrepareCommit -> regularSendUnlabelPreparing)
+//         allowing arbitrary preemption/rebase interleaving in between
+//       * preparing-state rebase encountering changed_u0 refuses to force-push newHead
+//         (keeps baseCommit < mainTip and remote u0 unchanged, sets hasConflict = true)
 //
 // Run commands:
 //   bunx --bun @informalsystems/quint typecheck spec/express_merge_2pl.qnt
-//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --invariant=inv_AtMostOneProcessingPerRepo
-//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --invariant=inv_MainLinearizableAndU0Sound
-//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --invariant=inv_Preempted2PLNeverOrphaned
-//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --invariant=inv_NoBugDeadlock
-//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --invariant='not(witness_SyncExpressPreemptsPausedPreparingAndRebasesHolder)'
-//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --invariant='not(witness_AsyncExpressYieldsAndRestores2PL)'
-//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --invariant='not(witness_U0ChangedEvictsAndReplaysBeforeMerge)'
+//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --max-steps=40 --invariant=inv_AtMostOneProcessingPerRepo
+//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --max-steps=40 --invariant=inv_MainLinearizableAndU0Sound
+//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --max-steps=40 --invariant=inv_Preempted2PLNeverOrphaned
+//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --max-steps=40 --invariant=inv_NoBugDeadlock
+//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --max-steps=40 --invariant='not(witness_SyncExpressPreemptsPausedPreparingAndRebasesHolder)'
+//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --max-steps=40 --invariant='not(witness_AsyncExpressYieldsAndRestores2PL)'
+//   bunx --bun @informalsystems/quint run spec/express_merge_2pl.qnt --max-samples=10000 --max-steps=40 --invariant='not(witness_U0ChangedEvictsAndReplaysBeforeMerge)'
 
 module express_merge_2pl {
 
@@ -73,6 +78,7 @@ module express_merge_2pl {
     waitingExternal: Set[AgendaId],
     holdingRes: bool,
     pausedForRes: bool,
+    commitPending: bool,
     committed: bool,
   }
 
@@ -126,7 +132,7 @@ module express_merge_2pl {
   // Audit flags for invariants and reachability witnesses
   var tier2JumpedTier1: bool
   var syncPreemptedPausedAndRebased: bool
-  var asyncYieldedPrs: Set[PrId]
+  var multiAAsyncYieldedWithBAndContender: bool
   var asyncRestored2PL: bool
 
   // =========================================================================
@@ -245,16 +251,16 @@ module express_merge_2pl {
         PR_BUGA    -> mkInitialPr(REPO_A, A_BUGA, ExpressBug, reqA),
       ),
       agendaState' = Map(
-        A_MULTI -> { kind: Regular2PL, repos: [REPO_A, REPO_B], active: true, waitingExternal: Set(), holdingRes: false, pausedForRes: false, committed: false },
-        A_REGA2 -> { kind: Regular2PL, repos: [REPO_A],         active: true, waitingExternal: Set(), holdingRes: false, pausedForRes: false, committed: false },
-        A_REGB  -> { kind: Regular2PL, repos: [REPO_B],         active: true, waitingExternal: Set(), holdingRes: false, pausedForRes: false, committed: false },
-        A_BUGA  -> { kind: ExpressBug, repos: [REPO_A],         active: bugActiveAtStart, waitingExternal: Set(), holdingRes: false, pausedForRes: false, committed: false },
+        A_MULTI -> { kind: Regular2PL, repos: [REPO_A, REPO_B], active: true, waitingExternal: Set(), holdingRes: false, pausedForRes: false, commitPending: false, committed: false },
+        A_REGA2 -> { kind: Regular2PL, repos: [REPO_A],         active: true, waitingExternal: Set(), holdingRes: false, pausedForRes: false, commitPending: false, committed: false },
+        A_REGB  -> { kind: Regular2PL, repos: [REPO_B],         active: true, waitingExternal: Set(), holdingRes: false, pausedForRes: false, commitPending: false, committed: false },
+        A_BUGA  -> { kind: ExpressBug, repos: [REPO_A],         active: bugActiveAtStart, waitingExternal: Set(), holdingRes: false, pausedForRes: false, commitPending: false, committed: false },
       ),
       clock' = 1,
       mergeLog' = [],
       tier2JumpedTier1' = false,
       syncPreemptedPausedAndRebased' = false,
-      asyncYieldedPrs' = Set(),
+      multiAAsyncYieldedWithBAndContender' = false,
       asyncRestored2PL' = false,
     }
   }
@@ -348,6 +354,7 @@ module express_merge_2pl {
       ag.kind == Regular2PL,
       ag.active,
       not(ag.committed),
+      not(ag.commitPending),
       ag.waitingExternal == Set(),
       not(ag.holdingRes),
       not(ag.pausedForRes),
@@ -370,7 +377,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -382,6 +389,7 @@ module express_merge_2pl {
       ag.kind == Regular2PL,
       ag.active,
       not(ag.committed),
+      not(ag.commitPending),
       ag.waitingExternal == Set(),
       not(ag.holdingRes),
       not(ag.pausedForRes),
@@ -395,7 +403,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -407,6 +415,7 @@ module express_merge_2pl {
       ag.kind == Regular2PL,
       ag.active,
       not(ag.committed),
+      not(ag.commitPending),
       ag.waitingExternal == Set(),
       not(ag.holdingRes),
       not(ag.pausedForRes),
@@ -420,7 +429,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -431,6 +440,7 @@ module express_merge_2pl {
     all {
       ag.kind == Regular2PL,
       ag.pausedForRes,
+      not(ag.commitPending),
       ag.waitingExternal == Set(),
       allLocksHeldAndClean(a),
       resFree,
@@ -442,7 +452,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -454,6 +464,7 @@ module express_merge_2pl {
     all {
       ag.kind == Regular2PL,
       ag.holdingRes,
+      not(ag.commitPending),
       ag.waitingExternal == Set(),
       allLocksHeldAndClean(a),
       agendaState' = agendaState.set(a, { ...ag, holdingRes: false }),
@@ -467,18 +478,20 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
 
-  // In-place conflict resolution while holding processing + preparing (after auto-rebase conflict)
+  // In-place conflict resolution while holding processing + preparing (after auto-rebase conflict or changed_u0)
   action regularInPlaceConflictFix(a: AgendaId, p: PrId): bool = {
     val ag = agendaState.get(a)
     val pr = prState.get(p)
     val tip = mainTip.get(pr.repo)
     all {
       ag.kind == Regular2PL,
+      not(ag.committed),
+      not(ag.commitPending),
       ag.waitingExternal == Set(),
       pr.agenda == a,
       pr.status == Open,
@@ -499,7 +512,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -516,6 +529,7 @@ module express_merge_2pl {
     all {
       agB.active,
       not(agB.committed),
+      not(agB.commitPending),
       agB.waitingExternal == Set(),
       prB.status == Open,
       L_PROCESSING.in(prB.labels),
@@ -527,6 +541,7 @@ module express_merge_2pl {
           ...agB,
           waitingExternal: agB.waitingExternal.union(Set(A_BUGA)),
           holdingRes: if (releaseOwnLock) false else agB.holdingRes,
+          pausedForRes: if (releaseOwnLock) false else agB.pausedForRes,
         }),
       prState' =
         val updatedBug = prState.set(PR_BUGA, { ...prBug, baseCommit: mainTip.get(REPO_A) })
@@ -546,7 +561,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -556,6 +571,7 @@ module express_merge_2pl {
     val ag = agendaState.get(a)
     all {
       ag.waitingExternal != Set(),
+      not(ag.commitPending),
       ag.waitingExternal.forall(ext =>
         prsOfAgenda(ext).forall(p => prState.get(p).status == Merged)
       ),
@@ -567,32 +583,54 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
 
-  // Commit 2PL transaction: remove preparing label once all PRs hold lock and u0 == u0Verified
-  action regularCommitPreparing(a: AgendaId): bool = {
+  // Step 1 of 2-step async commit: tally observes allLocksHeldAndClean & u0 == u0Verified,
+  // then initiates async DELETE /labels/preparing (commitPending = true).
+  action regularPrepareCommit(a: AgendaId): bool = {
     val ag = agendaState.get(a)
     val myPrs = prsOfAgenda(a)
     all {
       ag.kind == Regular2PL,
       ag.active,
       not(ag.committed),
+      not(ag.commitPending),
       ag.waitingExternal == Set(),
       not(ag.holdingRes),
       not(ag.pausedForRes),
+      allLocksHeldAndClean(a),
       myPrs.forall(p => {
         val pr = prState.get(p)
-        pr.status == Open and
-        L_PROCESSING.in(pr.labels) and
-        L_PREPARING.in(pr.labels) and
-        L_READY.in(pr.labels) and
-        not(pr.hasConflict) and
         pr.u0 == pr.u0Verified
       }),
-      agendaState' = agendaState.set(a, { ...ag, committed: true }),
+      agendaState' = agendaState.set(a, { ...ag, commitPending: true }),
+      prState' = prState,
+      mainTip' = mainTip,
+      repoRequireChecks' = repoRequireChecks,
+      clock' = clock,
+      mergeLog' = mergeLog,
+      tier2JumpedTier1' = tier2JumpedTier1,
+      syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
+      asyncRestored2PL' = asyncRestored2PL,
+    }
+  }
+
+  // Step 2 of 2-step async commit: DELETE /labels/preparing arrives asynchronously on GitHub
+  // without client-side headRefOid re-check, allowing arbitrary dequeueSyncPreempt /
+  // dequeueAsyncPreempt / preparingInFlightRebase interleaving between the two steps.
+  action regularSendUnlabelPreparing(a: AgendaId): bool = {
+    val ag = agendaState.get(a)
+    val myPrs = prsOfAgenda(a)
+    all {
+      ag.kind == Regular2PL,
+      ag.active,
+      ag.commitPending,
+      not(ag.committed),
+      agendaState' = agendaState.set(a, { ...ag, commitPending: false, committed: true }),
       prState' = myPrs.fold(prState, (m, p) => {
         val pr = m.get(p)
         m.set(p, {
@@ -600,6 +638,7 @@ module express_merge_2pl {
           labels: pr.labels.exclude(Set(L_PREPARING)),
           wasProcessing: false,
           checksPassed: false,
+          hasConflict: false,
         })
       }),
       mainTip' = mainTip,
@@ -608,7 +647,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -639,7 +678,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -670,7 +709,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -695,7 +734,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -717,7 +756,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -745,13 +784,15 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
 
   // =========================================================================
   // Actions: merge-queue (Single-Repo Mutex Dequeue & In-Flight Maintenance)
+  // NOTE: merge-queue actions NEVER read ghost pr.u0Verified for control flow;
+  //       they only compare patch-id u0 before/after rebase (same_u0 vs changed_u0).
   // =========================================================================
 
   // Dequeue when repo has no inFlight PR: strictly prioritizes Tier 0 > Tier 1 > Tier 2
@@ -760,69 +801,58 @@ module express_merge_2pl {
     val tip = mainTip.get(r)
     val isPrep = L_PREPARING.in(pr.labels)
     val jumped = isTier2Waiting(pr) and tier1Candidates(r) != Set()
-    val wasAsyncYielded = p.in(asyncYieldedPrs) and isTier1Waiting(pr)
+    val prMultiB = prState.get(PR_MULTI_B)
+    val multiBStillLocked =
+      prMultiB.status == Open and
+      L_PROCESSING.in(prMultiB.labels) and
+      L_PREPARING.in(prMultiB.labels)
+    val restoredMultiAAheadOfRegA2 =
+      multiAAsyncYieldedWithBAndContender and
+      r == REPO_A and
+      p == PR_MULTI_A and
+      isTier1Waiting(pr) and
+      prState.get(PR_BUGA).status == Merged and
+      multiBStillLocked and
+      isTier2Waiting(prState.get(PR_REGA2))
     nondet rebaseOutcome = Set("same_u0", "changed_u0", "conflict").oneOf()
     all {
       guardDequeueIdle(r, p),
       tier2JumpedTier1' = (tier2JumpedTier1 or jumped),
+      asyncRestored2PL' = (asyncRestored2PL or restoredMultiAAheadOfRegA2),
       if (isPrep) {
         if (pr.baseCommit == tip) {
-          all {
-            prState' = prState.set(p, {
-              ...pr,
-              labels: pr.labels.union(Set(L_PROCESSING)),
-              wasProcessing: true,
-              hasConflict: false,
-            }),
-            asyncRestored2PL' = asyncRestored2PL,
-          }
-        } else if (rebaseOutcome == "same_u0") {
-          all {
-            prState' = prState.set(p, {
-              ...pr,
-              labels: pr.labels.union(Set(L_PROCESSING)),
-              wasProcessing: true,
-              baseCommit: tip,
-              headCommit: pr.headCommit + 1,
-              hasConflict: false,
-            }),
-            asyncRestored2PL' = (asyncRestored2PL or wasAsyncYielded),
-          }
-        } else if (rebaseOutcome == "changed_u0") {
-          all {
-            prState' = prState.set(p, {
-              ...pr,
-              labels: pr.labels.union(Set(L_PROCESSING)),
-              wasProcessing: true,
-              baseCommit: tip,
-              headCommit: pr.headCommit + 1,
-              u0: pr.u0 + 1,
-              hasConflict: false,
-            }),
-            asyncRestored2PL' = (asyncRestored2PL or wasAsyncYielded),
-          }
-        } else {
-          // Conflict during preparing rebase: hold lock for in-place resolution
-          all {
-            prState' = prState.set(p, {
-              ...pr,
-              labels: pr.labels.union(Set(L_PROCESSING)),
-              wasProcessing: true,
-              hasConflict: true,
-            }),
-            asyncRestored2PL' = asyncRestored2PL,
-          }
-        }
-      } else {
-        // Non-preparing (ExpressBug or committed Regular2PL): claim processing
-        all {
           prState' = prState.set(p, {
             ...pr,
             labels: pr.labels.union(Set(L_PROCESSING)),
-            checksPassed: false,
-          }),
-          asyncRestored2PL' = asyncRestored2PL,
+            wasProcessing: true,
+            hasConflict: false,
+          })
+        } else if (rebaseOutcome == "same_u0") {
+          prState' = prState.set(p, {
+            ...pr,
+            labels: pr.labels.union(Set(L_PROCESSING)),
+            wasProcessing: true,
+            baseCommit: tip,
+            headCommit: pr.headCommit + 1,
+            hasConflict: false,
+          })
+        } else {
+          // Both "changed_u0" and "conflict" in preparing mode: do NOT force-push newHead,
+          // keep baseCommit < tip and remote u0 unchanged, hold lock with hasConflict = true.
+          prState' = prState.set(p, {
+            ...pr,
+            labels: pr.labels.union(Set(L_PROCESSING)),
+            wasProcessing: true,
+            hasConflict: true,
+          })
         }
+      } else {
+        // Non-preparing (ExpressBug or committed Regular2PL): claim processing
+        prState' = prState.set(p, {
+          ...pr,
+          labels: pr.labels.union(Set(L_PROCESSING)),
+          checksPassed: false,
+        })
       },
       mainTip' = mainTip,
       repoRequireChecks' = repoRequireChecks,
@@ -830,7 +860,7 @@ module express_merge_2pl {
       clock' = clock,
       mergeLog' = mergeLog,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
     }
   }
 
@@ -838,6 +868,7 @@ module express_merge_2pl {
   // Never removes processing from preparing holder h; rebases & merges ExpressBug b
   // and atomically rebases h onto new mainTip[r] in the same mutex step.
   // If b conflicts or changes u0, only b is evicted and h is untouched.
+  // If h encounters changed_u0 or conflict, h is NOT force-pushed (baseCommit < newTip, u0 unchanged, hasConflict = true).
   action dequeueSyncPreempt(r: Repo, b: PrId, h: PrId): bool = {
     val bp = prState.get(b)
     val hp = prState.get(h)
@@ -846,9 +877,7 @@ module express_merge_2pl {
     val newTip = tip + 1
     nondet bugRebaseOutcome = Set("same_u0", "changed_u0", "conflict").oneOf()
     nondet holderRebaseOutcome = Set("same_u0", "changed_u0", "conflict").oneOf()
-    val bugCanMerge =
-      bp.u0 == bp.u0Verified and
-      (bp.baseCommit == tip or bugRebaseOutcome == "same_u0")
+    val bugCanMerge = (bp.baseCommit == tip or bugRebaseOutcome == "same_u0")
     all {
       guardDequeueSyncPreempt(r, b, h),
       if (bugCanMerge) {
@@ -862,9 +891,9 @@ module express_merge_2pl {
         val rebasedH =
           if (holderRebaseOutcome == "same_u0") {
             { ...hp, baseCommit: newTip, headCommit: hp.headCommit + 1, hasConflict: false }
-          } else if (holderRebaseOutcome == "changed_u0") {
-            { ...hp, baseCommit: newTip, headCommit: hp.headCommit + 1, u0: hp.u0 + 1, hasConflict: false }
           } else {
+            // Both "changed_u0" and "conflict" in preparing mode: do NOT force-push newHead,
+            // keep baseCommit < newTip and remote u0 unchanged, mark hasConflict = true.
             { ...hp, hasConflict: true }
           }
         val rec: MergeRecord = {
@@ -883,12 +912,12 @@ module express_merge_2pl {
           mergeLog' = mergeLog.append(rec),
           syncPreemptedPausedAndRebased' = (
             syncPreemptedPausedAndRebased or
-            (hAg.pausedForRes and holderRebaseOutcome != "conflict")
+            (hAg.pausedForRes and holderRebaseOutcome == "same_u0")
           ),
         }
       } else {
         // Evict ONLY ExpressBug b (conflict or patch_changed); holder h is completely untouched!
-        val isU0Change = (bp.u0 != bp.u0Verified) or (bp.baseCommit < tip and bugRebaseOutcome == "changed_u0")
+        val isU0Change = (bp.baseCommit < tip and bugRebaseOutcome == "changed_u0")
         val evictedB = {
           ...bp,
           status: Evicted,
@@ -907,7 +936,7 @@ module express_merge_2pl {
       agendaState' = agendaState,
       clock' = clock,
       tier2JumpedTier1' = tier2JumpedTier1,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -918,6 +947,17 @@ module express_merge_2pl {
   action dequeueAsyncPreempt(r: Repo, b: PrId, h: PrId): bool = {
     val bp = prState.get(b)
     val hp = prState.get(h)
+    val prMultiB = prState.get(PR_MULTI_B)
+    val multiBHeld =
+      prMultiB.status == Open and
+      L_PROCESSING.in(prMultiB.labels) and
+      L_PREPARING.in(prMultiB.labels)
+    val yieldedMultiAWithBAndRegA2 =
+      r == REPO_A and
+      b == PR_BUGA and
+      h == PR_MULTI_A and
+      multiBHeld and
+      isTier2Waiting(prState.get(PR_REGA2))
     all {
       guardDequeueAsyncPreempt(r, b, h),
       prState' = prState
@@ -931,7 +971,9 @@ module express_merge_2pl {
           labels: bp.labels.union(Set(L_PROCESSING)),
           checksPassed: false,
         }),
-      asyncYieldedPrs' = asyncYieldedPrs.union(Set(h)),
+      multiAAsyncYieldedWithBAndContender' = (
+        multiAAsyncYieldedWithBAndContender or yieldedMultiAWithBAndRegA2
+      ),
       mainTip' = mainTip,
       repoRequireChecks' = repoRequireChecks,
       agendaState' = agendaState,
@@ -950,7 +992,7 @@ module express_merge_2pl {
     nondet rebaseOutcome = Set("same_u0", "changed_u0", "conflict").oneOf()
     all {
       guardCommittedInFlightSync(r, p),
-      if (rebaseOutcome == "same_u0" and pr.u0 == pr.u0Verified) {
+      if (rebaseOutcome == "same_u0") {
         prState' = prState.set(p, {
           ...pr,
           baseCommit: tip,
@@ -959,7 +1001,7 @@ module express_merge_2pl {
         })
       } else {
         // Conflict or u0 changed -> evict without pushing/merging
-        val isU0Change = (pr.u0 != pr.u0Verified) or (rebaseOutcome == "changed_u0")
+        val isU0Change = (rebaseOutcome == "changed_u0")
         prState' = prState.set(p, {
           ...pr,
           status: Evicted,
@@ -976,7 +1018,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -1005,65 +1047,49 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
 
-  // Merge an up-to-date committed in-flight PR (enforcing u0 == u0Verified soundness)
+  // Merge an up-to-date committed in-flight PR using ONLY merge-queue visible preconditions.
+  // Ghost u0Verified is recorded into mergeLog purely for non-vacuous inv_MainLinearizableAndU0Sound verification.
   action committedInFlightMerge(r: Repo, p: PrId): bool = {
     val pr = prState.get(p)
     val tip = mainTip.get(r)
     val newTip = tip + 1
+    val rec: MergeRecord = {
+      pr: p,
+      repo: r,
+      baseAtMerge: pr.baseCommit,
+      mainTipBeforeMerge: tip,
+      mainTipAfterMerge: newTip,
+      u0AtMerge: pr.u0,
+      u0VerifiedAtMerge: pr.u0Verified,
+      checksSatisfied: not(repoRequireChecks.get(r)) or pr.checksPassed,
+    }
     all {
       guardCommittedInFlightMerge(r, p),
-      if (pr.u0 == pr.u0Verified) {
-        val rec: MergeRecord = {
-          pr: p,
-          repo: r,
-          baseAtMerge: pr.baseCommit,
-          mainTipBeforeMerge: tip,
-          mainTipAfterMerge: newTip,
-          u0AtMerge: pr.u0,
-          u0VerifiedAtMerge: pr.u0Verified,
-          checksSatisfied: not(repoRequireChecks.get(r)) or pr.checksPassed,
-        }
-        all {
-          mainTip' = mainTip.set(r, newTip),
-          prState' = prState.set(p, {
-            ...pr,
-            status: Merged,
-            labels: pr.labels.exclude(Set(L_READY, L_PROCESSING)),
-            wasProcessing: false,
-          }),
-          mergeLog' = mergeLog.append(rec),
-        }
-      } else {
-        // Defensive u0 guard: never merge unverified u0
-        all {
-          mainTip' = mainTip,
-          prState' = prState.set(p, {
-            ...pr,
-            status: Evicted,
-            labels: pr.labels.exclude(Set(L_READY, L_PROCESSING)).union(Set(L_ACTION_REQUIRED)),
-            evictCount: pr.evictCount + 1,
-            evictedForU0Change: true,
-            checksPassed: false,
-          }),
-          mergeLog' = mergeLog,
-        }
-      },
+      mainTip' = mainTip.set(r, newTip),
+      prState' = prState.set(p, {
+        ...pr,
+        status: Merged,
+        labels: pr.labels.exclude(Set(L_READY, L_PROCESSING)),
+        wasProcessing: false,
+      }),
+      mergeLog' = mergeLog.append(rec),
       repoRequireChecks' = repoRequireChecks,
       agendaState' = agendaState,
       clock' = clock,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
 
-  // In-flight preparing PR rebase maintenance if behind mainTip[r]
+  // In-flight preparing PR rebase maintenance if behind mainTip[r].
+  // On changed_u0 or conflict: does NOT force-push newHead (keeps baseCommit < tip and remote u0 unchanged, sets hasConflict = true).
   action preparingInFlightRebase(r: Repo, p: PrId): bool = {
     val pr = prState.get(p)
     val tip = mainTip.get(r)
@@ -1077,9 +1103,9 @@ module express_merge_2pl {
       not(pr.hasConflict),
       if (rebaseOutcome == "same_u0") {
         prState' = prState.set(p, { ...pr, baseCommit: tip, headCommit: pr.headCommit + 1, hasConflict: false })
-      } else if (rebaseOutcome == "changed_u0") {
-        prState' = prState.set(p, { ...pr, baseCommit: tip, headCommit: pr.headCommit + 1, u0: pr.u0 + 1, hasConflict: false })
       } else {
+        // Both "changed_u0" and "conflict" in preparing mode: do NOT force-push newHead,
+        // keep baseCommit < tip and remote u0 unchanged, mark hasConflict = true.
         prState' = prState.set(p, { ...pr, hasConflict: true })
       },
       mainTip' = mainTip,
@@ -1089,7 +1115,7 @@ module express_merge_2pl {
       mergeLog' = mergeLog,
       tier2JumpedTier1' = tier2JumpedTier1,
       syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-      asyncYieldedPrs' = asyncYieldedPrs,
+      multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
       asyncRestored2PL' = asyncRestored2PL,
     }
   }
@@ -1109,7 +1135,7 @@ module express_merge_2pl {
     mergeLog' = mergeLog,
     tier2JumpedTier1' = tier2JumpedTier1,
     syncPreemptedPausedAndRebased' = syncPreemptedPausedAndRebased,
-    asyncYieldedPrs' = asyncYieldedPrs,
+    multiAAsyncYieldedWithBAndContender' = multiAAsyncYieldedWithBAndContender,
     asyncRestored2PL' = asyncRestored2PL,
   }
 
@@ -1144,7 +1170,10 @@ module express_merge_2pl {
     regularClearExternalWait(a),
 
     nondet a = AGENDAS.oneOf()
-    regularCommitPreparing(a),
+    regularPrepareCommit(a),
+
+    nondet a = AGENDAS.oneOf()
+    regularSendUnlabelPreparing(a),
 
     nondet p = PRS.oneOf()
     regularEvictedConflictFix(p),
@@ -1302,10 +1331,15 @@ module express_merge_2pl {
   val witness_SyncExpressPreemptsPausedPreparingAndRebasesHolder: bool =
     syncPreemptedPausedAndRebased
 
-  // Witness 2: Async ExpressBug (requireChecks = true) causes preparing 2PL holder to
-  // yield processing to Tier-1, merges after checks, and Tier-1 holder is restored & rebased.
+  // Witness 2: Async ExpressBug (requireChecks = true) causes multi-repo PR_MULTI_A to
+  // yield processing to Tier-1 while A_MULTI simultaneously holds high-order PR_MULTI_B
+  // (processing + preparing) and Tier-2 PR_REGA2 is competing on RepoA; after PR_BUGA merges,
+  // PR_MULTI_A restores ahead of PR_REGA2 without releasing PR_MULTI_B, and the full A_MULTI tree merges.
   val witness_AsyncExpressYieldsAndRestores2PL: bool =
-    asyncRestored2PL
+    asyncRestored2PL and
+    prState.get(PR_BUGA).status == Merged and
+    prState.get(PR_MULTI_A).status == Merged and
+    prState.get(PR_MULTI_B).status == Merged
 
   // Witness 3: A PR encounters u0 change on rebase, gets evicted (not merged),
   // rebases + replays evidence (updating u0Verified), and subsequently merges cleanly.
