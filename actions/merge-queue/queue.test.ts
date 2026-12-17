@@ -1132,6 +1132,7 @@ test('enableAutoMerge falls back to direct merge on clean status when all non-ig
     })
     assert.equal(res.scenario.prs?.[0]?.state, 'MERGED')
     assert.ok(!labelsOf(res.scenario, 1).includes(PROCESSING))
+    assert.ok(!labelsOf(res.scenario, 1).includes(READY))
     // Queue advanced to PR 2, which has a pending check -> refused direct merge fallback!
     assert.ok(labelsOf(res.scenario, 2).includes(PROCESSING))
     assert.equal(res.scenario.prs?.[1]?.state, 'OPEN')

@@ -704,6 +704,7 @@ async function directMergePr(
   }
   log(`Directly merged PR #${prNumber} (--${MERGE_METHOD}, head=${headRefOid.slice(0, 7)}).`)
   removeLabel(prNumber, PROCESSING_LABEL)
+  removeLabel(prNumber, READY_LABEL)
   await dequeue(depth + 1, String(prNumber))
   return 'acted'
 }
@@ -1205,6 +1206,7 @@ async function syncBranchAndWatch(
         const armRes = enableAutoMerge(prNumber, oldHead)
         if (armRes === 'merged') {
           removeLabel(prNumber, PROCESSING_LABEL)
+          removeLabel(prNumber, READY_LABEL)
           await dequeue(depth + 1, String(prNumber))
           return 'merged'
         }
@@ -1342,6 +1344,7 @@ async function syncBranchAndWatch(
     const armRes = enableAutoMerge(prNumber, newHead)
     if (armRes === 'merged') {
       removeLabel(prNumber, PROCESSING_LABEL)
+      removeLabel(prNumber, READY_LABEL)
       await dequeue(depth + 1, String(prNumber))
       return 'merged'
     }
@@ -1980,6 +1983,7 @@ async function maintainInFlight(
     const armRes = enableAutoMerge(prNumber, updatedSnap.headRefOid, rollup)
     if (armRes === 'merged') {
       removeLabel(prNumber, PROCESSING_LABEL)
+      removeLabel(prNumber, READY_LABEL)
       await dequeue(depth + 1, String(prNumber))
       return { outcome: 'idle' }
     }
@@ -2164,8 +2168,9 @@ async function cleanup(): Promise<void> {
   const hasProcessing = labelNames.includes(PROCESSING_LABEL)
 
   if (EVENT_ACTION === 'closed') {
-    log(`In-flight PR #${EVENT_PR_NUMBER} closed/merged. Cleaning up processing label and advancing the queue.`)
+    log(`In-flight PR #${EVENT_PR_NUMBER} closed/merged. Cleaning up queue labels and advancing the queue.`)
     if (hasProcessing) removeLabel(EVENT_PR_NUMBER, PROCESSING_LABEL)
+    if (labelNames.includes(READY_LABEL)) removeLabel(EVENT_PR_NUMBER, READY_LABEL)
     await dequeue(0, String(EVENT_PR_NUMBER))
     return
   }
