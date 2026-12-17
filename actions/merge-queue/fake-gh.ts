@@ -72,6 +72,8 @@ export interface FakeScenario {
   processingIssuesOverride?: Array<{ number: number; pull_request?: unknown }>
   nonPrIssues?: Array<{ number: number }>
   gitBareRepo?: string
+  advanceBaseOnMerge?: boolean
+  recordLabelTimeline?: boolean
   slurp?: boolean
   slurpResult?: unknown
   helpThrows?: boolean
@@ -305,7 +307,15 @@ if (args[0] === 'api' && args.includes('-X')) {
     const existing = new Set((item.labels || []).map((l) => l.name))
     const next = [...(item.labels || [])]
     for (const label of labels) {
-      if (!existing.has(label)) next.push({ name: label })
+      if (!existing.has(label)) {
+        next.push({ name: label })
+        if (scenario.recordLabelTimeline) {
+          item.timeline = [
+            ...(item.timeline || []),
+            { event: 'labeled', label: { name: label }, created_at: new Date().toISOString() },
+          ]
+        }
+      }
     }
     item.labels = next
     ok([])
@@ -417,6 +427,37 @@ if (args[0] === 'pr' && args[1] === 'merge') {
   } else if (isAuto) {
     item.autoMergeRequest = { enabledBy: 'queue' }
   } else {
+    if (scenario.advanceBaseOnMerge && scenario.gitBareRepo && item.headRefName && item.baseRefName) {
+      const baseRef = `refs/heads/${item.baseRefName}`
+      const headRef = `refs/heads/${item.headRefName}`
+      const baseSha = execFileSync('git', ['-C', scenario.gitBareRepo, 'rev-parse', baseRef], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim()
+      const headSha = execFileSync('git', ['-C', scenario.gitBareRepo, 'rev-parse', headRef], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim()
+      const mergedSha = execFileSync(
+        'git',
+        ['-C', scenario.gitBareRepo, 'commit-tree', `${headSha}^{tree}`, '-p', baseSha, '-m', `Merge PR #${number}`],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: 'merge-queue[bot]',
+            GIT_AUTHOR_EMAIL: 'merge-queue[bot]@users.noreply.github.com',
+            GIT_COMMITTER_NAME: 'merge-queue[bot]',
+            GIT_COMMITTER_EMAIL: 'merge-queue[bot]@users.noreply.github.com',
+          },
+        },
+      ).trim()
+      execFileSync('git', ['-C', scenario.gitBareRepo, 'update-ref', baseRef, mergedSha], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    }
     item.state = 'MERGED'
     item.autoMergeRequest = null
   }

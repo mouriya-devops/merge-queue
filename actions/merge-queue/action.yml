@@ -32,10 +32,19 @@ inputs:
     description: >
       Optional label marking an open transaction: while present on the in-flight
       PR, the queue holds the lock and rebases onto target_branch without
-      merging, skips patch-id/u0 checks, and keeps the lock across CI failures,
-      synchronize pushes, and rebase conflicts until removed (or lease timeout).
+      merging, keeps the lock across CI failures, synchronize pushes, rebase
+      conflicts, and zero-context (u0) patch-id changes (refusing to push when
+      u0 diverges and posting a conflict marker for in-lock resync/evidence
+      replay) until removed (or lease timeout).
     required: false
     default: 'merge-queue: preparing'
+  priority_label:
+    description: >
+      Optional label marking express priority PRs (without preparing_label)
+      that rank ahead of waiting PRs and preempt uncommitted preparing locks.
+      Set to empty string to disable priority preemption.
+    required: false
+    default: 'bug'
   requires_action_label:
     description: 'System-owned label applied when a PR is evicted from the queue.'
     required: false
@@ -180,6 +189,7 @@ runs:
         MQ_READY_LABEL: ${{ inputs.ready_label }}
         MQ_PROCESSING_LABEL: ${{ inputs.processing_label }}
         MQ_PREPARING_LABEL: ${{ inputs.preparing_label }}
+        MQ_PRIORITY_LABEL: ${{ inputs.priority_label }}
         MQ_REQUIRES_ACTION_LABEL: ${{ inputs.requires_action_label }}
         MQ_BLOCK_LABELS: ${{ inputs.block_labels }}
         MQ_REQUIRE_REVIEW: ${{ inputs.require_review }}
