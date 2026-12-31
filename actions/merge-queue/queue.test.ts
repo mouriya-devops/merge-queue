@@ -1834,9 +1834,13 @@ test('admission: a landed bug PR holds conflicting PRs back until its entry is g
     enterQueue(fix, 1, { enteredAt: day(2), phase: 'away' })
     enterQueue(fix, 2, { enteredAt: day(3), phase: 'verifying' })
     enterQueue(fix, 4, { enteredAt: '2025-12-31T00:00:00Z', phase: 'away' })
-    const waitingFor = (): Record<string, number[]> => {
+    const waitingFor = (listedAsOpen?: number[]): Record<string, number[]> => {
       const prs = [verifying(1), verifying(2), landed, verifying(4), committed(5)]
-      const res = run('dequeue', { gitBareRepo: fix.bareDir, prs }, { MQ_REQUIRE_CHECKS: 'false' })
+      const res = run(
+        'dequeue',
+        { gitBareRepo: fix.bareDir, prs, ...(listedAsOpen ? { readyOverride: listedAsOpen } : {}) },
+        { MQ_REQUIRE_CHECKS: 'false' },
+      )
       assertOk(res)
       assert.ok(!(res.scenario.mergeOps ?? []).some((op) => op.pr === 5))
       return Object.fromEntries(Object.entries(grantsOf(fix)).map(([n, g]) => [n, g.waitingFor]))
@@ -1844,6 +1848,7 @@ test('admission: a landed bug PR holds conflicting PRs back until its entry is g
 
     enterQueue(fix, 3, { enteredAt: day(4), phase: 'committed', bug: true })
     assert.deepEqual(waitingFor(), { 1: [3, 5], 2: [], 4: [], 5: [3] })
+    assert.deepEqual(waitingFor([1, 2, 3, 4, 5]), { 1: [3, 5], 2: [], 4: [], 5: [3] })
 
     enterQueue(fix, 3, { enteredAt: day(4), phase: 'committed', bug: true }, day(4))
     enterQueue(fix, 5, { enteredAt: day(1), phase: 'verifying' })

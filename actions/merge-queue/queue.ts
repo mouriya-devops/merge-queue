@@ -1281,17 +1281,20 @@ async function planQueue(): Promise<QueuePlan> {
     )
     const entries = new Map<number, Entry>()
     const settling: Settling[] = []
+    const settleIfLanded = (pr: PrSnapshot, entry: Entry | undefined): void => {
+      if (pr.state !== 'MERGED' || !entry?.bug || idleMinutesSince(entry.updatedAt) >= STALE_AFTER_MINUTES) return
+      const landedAs = pr.mergeCommit?.oid
+      if (landedAs === undefined) throw new Error(`GitHub does not report the merge commit of PR #${pr.number} yet`)
+      if (!tryGit(dir, ['cat-file', '-e', landedAs]).ok) {
+        git(dir, ['fetch', '--no-tags', 'origin', `refs/heads/${TARGET_BRANCH}:${target}`], { auth: true })
+      }
+      settling.push(settlingOf(dir, pr.number, landedAs))
+    }
     for (const entry of readEntries(dir, (name) => log(`Ignoring unreadable queue entry ${name}.`))) {
       if (!known.has(entry.pr)) {
         const pr = viewPr(entry.pr)
         if (pr.baseRefName !== TARGET_BRANCH) continue
-        const landedAs = pr.state === 'MERGED' ? pr.mergeCommit?.oid : undefined
-        if (landedAs !== undefined && entry.bug && idleMinutesSince(entry.updatedAt) < STALE_AFTER_MINUTES) {
-          if (!tryGit(dir, ['cat-file', '-e', landedAs]).ok) {
-            git(dir, ['fetch', '--no-tags', 'origin', `refs/heads/${TARGET_BRANCH}:${target}`], { auth: true })
-          }
-          settling.push(settlingOf(dir, pr.number, landedAs))
-        }
+        settleIfLanded(pr, entry)
         if (pr.state !== 'OPEN') continue
         known.set(pr.number, pr)
       }
@@ -1307,7 +1310,10 @@ async function planQueue(): Promise<QueuePlan> {
       const source = isForkPr(pr) ? `refs/pull/${pr.number}/head` : `refs/heads/${pr.headRefName}`
       const fetched = tryGit(dir, ['fetch', '--no-tags', 'origin', source], { auth: true })
       if (!fetched.ok) {
-        if (viewPr(pr.number).state !== 'OPEN') continue
+        // The PR list can still show a PR that has just landed and lost its branch.
+        const now = viewPr(pr.number)
+        settleIfLanded(now, entry)
+        if (now.state !== 'OPEN') continue
         throw new Error(`git fetch of PR #${pr.number} failed: ${sanitizeSecret(fetched.stderr)}`)
       }
       const head = git(dir, ['rev-parse', 'FETCH_HEAD'])
