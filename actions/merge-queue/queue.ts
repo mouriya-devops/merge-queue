@@ -3,14 +3,32 @@
 // Commands: dequeue | check-completion | cleanup | watchdog (see action.yml).
 //
 // Stateless by design: all coordination truth lives in GitHub itself:
-//   - In-flight PR: open PR targeting target_branch carrying processing_label
+//   - Landing PR: the one open PR targeting target_branch carrying processing_label
+//   - Queue entries of coordinated PRs: refs/tally/queue/*, written by their coordinator, only read here
+//   - Admissions: refs/merge-queue/admission/<target_branch>, written only here
 //   - Watched SHA: live PR headRefOid
-//   - Claimed/synced clock: max(latest processing_label timeline event, head commit committedDate, latest keepalive comment for preparing PRs)
+//   - Claimed/synced clock: max(latest processing_label timeline event, head commit committedDate)
 //   - Cancelled-check rerun budget: authoritative run_attempt from Actions Runs API
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  admissionRef,
+  BranchComparer,
+  compareTurn,
+  decide,
+  type Entry,
+  ENTRY_REF_PREFIX,
+  type Grant,
+  type Grants,
+  type Participant,
+  type Phase,
+  readEntries,
+  readGrants,
+  renderGrants,
+  samePatch,
+} from './admission.ts'
 import { errorText } from './errors.ts'
 import { paginate } from './pagination.ts'
 import { patchIdsOfRange } from './patch.ts'
@@ -100,24 +118,6 @@ interface RollupGraphQLResponse {
   }
 }
 
-interface PrCommentNode {
-  body?: string | null
-  createdAt?: string | null
-}
-
-interface PrCommentsGraphQLResponse {
-  errors?: Array<{ message?: string }>
-  data?: {
-    repository?: {
-      pullRequest?: {
-        comments?: {
-          nodes?: Array<PrCommentNode | null>
-        } | null
-      } | null
-    } | null
-  }
-}
-
 type CheckBucket = 'fail' | 'cancelled' | 'pending' | 'pass'
 
 interface EvaluatedCheck {
@@ -155,7 +155,6 @@ type EvictReason =
   | 'checks_failed'
   | 'checks_cancelled'
   | 'stale'
-  | 'stale-transaction'
   | 'fork_pr'
   | 'review_blocked'
   | 'update_failed'
@@ -207,6 +206,7 @@ const READY_LABEL = process.env.MQ_READY_LABEL || 'merge-queue: ready'
 const PROCESSING_LABEL = process.env.MQ_PROCESSING_LABEL || 'merge-queue: processing'
 const PREPARING_LABEL = (process.env.MQ_PREPARING_LABEL ?? 'merge-queue: preparing').trim()
 const PRIORITY_LABEL = (process.env.MQ_PRIORITY_LABEL ?? 'bug').trim()
+const COORDINATED_LABEL = 'ghc'
 const REQUIRES_ACTION_LABEL = process.env.MQ_REQUIRES_ACTION_LABEL || 'merge-queue: action-required'
 const BLOCK_LABELS = parseList(process.env.MQ_BLOCK_LABELS, 'dont merge,do not merge')
 const REQUIRE_REVIEW = process.env.MQ_REQUIRE_REVIEW === 'true'
@@ -371,10 +371,13 @@ function isPreparing(labels: readonly string[]): boolean {
   return PREPARING_LABEL !== '' && labels.includes(PREPARING_LABEL)
 }
 
-function isExpressPr(labels: readonly string[]): boolean {
-  if (PRIORITY_LABEL === '' || isPreparing(labels)) return false
-  const target = PRIORITY_LABEL.toLowerCase()
-  return labels.some((label) => label.toLowerCase() === target)
+const hasLabel = (labels: readonly string[], wanted: string): boolean =>
+  wanted !== '' && labels.some((label) => label.toLowerCase() === wanted.toLowerCase())
+
+/** A coordinated PR is express only when its entry says so: older coordinated PRs carry the label without the right. */
+function isExpressPr(labels: readonly string[], entry: Entry | undefined): boolean {
+  if (entry) return entry.bug
+  return hasLabel(labels, PRIORITY_LABEL) && !hasLabel(labels, COORDINATED_LABEL) && !isPreparing(labels)
 }
 
 function findBlockLabel(labels: GhLabel[] | undefined, blockLabels: string[]): string | null {
@@ -497,91 +500,6 @@ function comment(prNumber: PrNumber, body: string): void {
   logAction(`comment on PR #${prNumber}: ${body.split('\n')[0]}`)
   if (DRY_RUN) return
   gh(['pr', 'comment', String(prNumber), '--body', body])
-}
-
-const KEEPALIVE_MARKER = '<!-- merge-queue:keepalive -->'
-
-const PR_RECENT_COMMENTS_QUERY = `
-query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      comments(last: 20) {
-        nodes {
-          body
-          createdAt
-        }
-      }
-    }
-  }
-}
-`.trim()
-
-function readRecentPrComments(prNumber: PrNumber): PrCommentNode[] {
-  try {
-    const resp = ghJson<PrCommentsGraphQLResponse>([
-      'api',
-      'graphql',
-      '-f',
-      `query=${PR_RECENT_COMMENTS_QUERY}`,
-      '-F',
-      `owner=${OWNER}`,
-      '-F',
-      `name=${REPO_NAME}`,
-      '-F',
-      `number=${Number(prNumber)}`,
-    ])
-    if (resp.errors && resp.errors.length > 0) {
-      log(
-        `Warning: could not read recent comments for PR #${prNumber}: ${resp.errors.map((e) => e.message || 'GraphQL error').join('; ')}`,
-      )
-      return []
-    }
-    const nodes = resp.data?.repository?.pullRequest?.comments?.nodes || []
-    return nodes.filter((node): node is PrCommentNode => Boolean(node))
-  } catch (err) {
-    log(`Warning: could not read recent comments for PR #${prNumber}: ${errorText(err).split('\n')[0]}`)
-    return []
-  }
-}
-
-function prHasConflictComment(prNumber: PrNumber, headOid: string): boolean {
-  const marker = `<!-- merge-queue:conflict head=${headOid} -->`
-  return readRecentPrComments(prNumber).some((node) => Boolean(node.body?.includes(marker)))
-}
-
-function getLatestKeepaliveTimestamp(prNumber: PrNumber): string | null {
-  const nodes = readRecentPrComments(prNumber)
-  let latest: string | null = null
-  for (const node of nodes) {
-    if (!node.body?.includes(KEEPALIVE_MARKER) || !node.createdAt) continue
-    if (!Number.isFinite(Date.parse(node.createdAt))) continue
-    if (latest === null || compareIsoDates(node.createdAt, latest) >= 0) {
-      latest = node.createdAt
-    }
-  }
-  return latest
-}
-
-function commentPreparingConflict(
-  prNumber: PrNumber,
-  headOid: string,
-  detail: string,
-  headline?: string,
-  footer?: string,
-): void {
-  const sha = headOid || 'unknown'
-  const marker = `<!-- merge-queue:conflict head=${sha} -->`
-  if (prHasConflictComment(prNumber, sha)) {
-    log(`Conflict comment already posted for PR #${prNumber} at head ${sha.slice(0, 7)}; skipping duplicate comment.`)
-    return
-  }
-  const intro =
-    headline ??
-    `Rebase onto \`${TARGET_BRANCH}\` conflicted while holding the merge-queue transaction lock (\`${PROCESSING_LABEL}\` + \`${READY_LABEL}\` + \`${PREPARING_LABEL}\`).`
-  const outro =
-    footer ??
-    `Resolve the conflict locally and push to this branch while keeping the transaction lock (\`${PROCESSING_LABEL}\` + \`${READY_LABEL}\` + \`${PREPARING_LABEL}\`); remove \`${PREPARING_LABEL}\` once CI is green and ready to merge.`
-  comment(prNumber, `${marker}\n${intro}\n\n${detail}\n\n${outro}`)
 }
 
 function enableAutoMerge(
@@ -734,66 +652,7 @@ function getLatestLabelTimestamp(prNumber: PrNumber, labelName: string): string 
   return latest
 }
 
-type QueueTier = 0 | 1 | 2
-
-interface RankedCandidate extends PrSnapshot {
-  tier: QueueTier
-  readySince: string
-}
-
-function getCandidateTimelineInfo(
-  prNumber: number,
-  fallback: string,
-): { readySince: string; latestProcessingAt: string | null } {
-  const events = ghPaginatedJson(`repos/${REPO}/issues/${prNumber}/timeline?per_page=100`)
-  let readySince: string | null = null
-  let latestProcessingAt: string | null = null
-  for (const e of events) {
-    if (e.event !== 'labeled' || !e.created_at) continue
-    if (e.label?.name === READY_LABEL) {
-      if (readySince === null || compareIsoDates(e.created_at, readySince) >= 0) {
-        readySince = e.created_at
-      }
-    } else if (e.label?.name === PROCESSING_LABEL) {
-      if (latestProcessingAt === null || compareIsoDates(e.created_at, latestProcessingAt) >= 0) {
-        latestProcessingAt = e.created_at
-      }
-    }
-  }
-  return {
-    readySince: readySince || fallback,
-    latestProcessingAt,
-  }
-}
-
-function classifyCandidate(pr: PrSnapshot): RankedCandidate {
-  const labelNames = labelNamesOf(pr.labels)
-  const { readySince, latestProcessingAt } = getCandidateTimelineInfo(pr.number, pr.createdAt)
-  let tier: QueueTier = 2
-  if (isExpressPr(labelNames)) {
-    tier = 0
-  } else if (
-    isPreparing(labelNames) &&
-    latestProcessingAt !== null &&
-    compareIsoDates(latestProcessingAt, readySince) >= 0
-  ) {
-    tier = 1
-  }
-  return { ...pr, tier, readySince }
-}
-
-function sortCandidates(items: readonly RankedCandidate[]): RankedCandidate[] {
-  return [...items].sort(
-    (a, b) => a.tier - b.tier || compareIsoDates(a.readySince, b.readySince) || a.number - b.number,
-  )
-}
-
-function getClaimedAt(
-  prNumber: PrNumber,
-  committedDate: string | null,
-  fallback: string,
-  includeKeepalive = false,
-): string {
+function getClaimedAt(prNumber: PrNumber, committedDate: string | null, fallback: string): string {
   let labeledAt: string | null = null
   try {
     labeledAt = getLatestLabelTimestamp(prNumber, PROCESSING_LABEL)
@@ -802,8 +661,7 @@ function getClaimedAt(
       `Warning: could not read timeline for PR #${prNumber}: ${errorText(err).split('\n')[0]}. Using commit date/createdAt.`,
     )
   }
-  const keepaliveAt = includeKeepalive ? getLatestKeepaliveTimestamp(prNumber) : null
-  const candidates = [labeledAt, committedDate, keepaliveAt].filter((v): v is string => Boolean(v))
+  const candidates = [labeledAt, committedDate].filter((v): v is string => Boolean(v))
   if (candidates.length === 0) return fallback
   return candidates.reduce((best, cur) => (compareIsoDates(cur, best) > 0 ? cur : best))
 }
@@ -891,7 +749,7 @@ function readCommitRollup(headRefOid: string): CommitRollup {
 }
 
 /**
- * Strongly-consistent discovery of the currently in-flight PR for TARGET_BRANCH.
+ * Strongly-consistent discovery of the PR that is landing on TARGET_BRANCH.
  * If >1 open PR carries PROCESSING_LABEL for TARGET_BRANCH, keeps the oldest by
  * createdAt (tie-break PR number) and cleans up extras.
  */
@@ -905,9 +763,7 @@ function findInFlightPr(): PrSnapshot | null {
   for (const num of prNumbers) {
     try {
       const snap = viewPr(num)
-      if (snap.state === 'OPEN' && snap.baseRefName === TARGET_BRANCH) {
-        matching.push(snap)
-      }
+      if (snap.state === 'OPEN' && snap.baseRefName === TARGET_BRANCH) matching.push(snap)
     } catch (err) {
       log(`Warning: could not load processing-labeled PR #${num}: ${errorText(err).split('\n')[0]}`)
     }
@@ -1103,8 +959,6 @@ async function syncBranchAndWatch(
   snap: PrSnapshot,
   depth = 0,
 ): Promise<'acted' | 'waiting' | 'evicted' | 'released' | 'merged'> {
-  const preparing = isPreparing(labelNamesOf(snap.labels))
-
   if (isForkPr(snap)) {
     const headDesc =
       snap.headRepository && snap.headRepositoryOwner
@@ -1122,8 +976,7 @@ async function syncBranchAndWatch(
   }
 
   let autoMergeDisarmed = false
-  // Disarm auto-merge upfront whenever preparing (open transaction) or GitHub already flags BEHIND.
-  if (snap.autoMergeRequest && (preparing || snap.mergeStateStatus === 'BEHIND')) {
+  if (snap.autoMergeRequest && snap.mergeStateStatus === 'BEHIND') {
     if (!disableAutoMerge(prNumber)) {
       log(`Could not disable auto-merge on PR #${prNumber} before rebasing. Keeping claim so the next pass retries.`)
       return 'waiting'
@@ -1136,12 +989,6 @@ async function syncBranchAndWatch(
       disableAutoMerge(prNumber)
     }
     logAction(`rebase PR #${prNumber} (${snap.headRefName}) onto ${TARGET_BRANCH} and force-with-lease push`)
-    if (preparing) {
-      log(
-        `[dry-run] PR #${prNumber} carries "${PREPARING_LABEL}"; would hold transaction lock without merging or arming auto-merge.`,
-      )
-      return 'acted'
-    }
     if (!REQUIRE_CHECKS) {
       return await directMergePr(prNumber, snap.headRefOid, depth)
     }
@@ -1175,18 +1022,6 @@ async function syncBranchAndWatch(
 
     if (isGitAncestor(tmpDir, targetRef, headRef)) {
       log(`PR #${prNumber} is already up to date with ${TARGET_BRANCH} (skipping rebase).`)
-      if (preparing) {
-        if (snap.mergeable === 'CONFLICTING' || snap.mergeStateStatus === 'DIRTY') {
-          log(
-            `PR #${prNumber} carries "${PREPARING_LABEL}" and \`${TARGET_BRANCH}\` is already an ancestor of ${oldHead.slice(0, 7)}; treating GitHub mergeable=${snap.mergeable}/mergeStateStatus=${snap.mergeStateStatus} as stale cache. Holding transaction lock (${PROCESSING_LABEL}) without stamping a conflict.`,
-          )
-        } else {
-          log(
-            `PR #${prNumber} carries "${PREPARING_LABEL}" and is already up to date with ${TARGET_BRANCH}. Holding transaction lock without merging.`,
-          )
-        }
-        return 'waiting'
-      }
       const mergeable = await resolveMergeable(prNumber, snap.mergeable)
       if (mergeable === 'CONFLICTING') {
         await evict(
@@ -1243,13 +1078,6 @@ async function syncBranchAndWatch(
         conflictFiles.length > 0
           ? `Conflicting files:\n${conflictFiles.map((file) => `- \`${file}\``).join('\n')}`
           : `Git rebase error: ${sanitizeSecret(rebaseRes.stderr || rebaseRes.stdout).split('\n')[0]}`
-      if (preparing) {
-        log(
-          `Rebase onto \`${TARGET_BRANCH}\` conflicted for preparing PR #${prNumber} (${oldHead.slice(0, 7)}). Keeping transaction lock (${PROCESSING_LABEL}) for in-place conflict resolution.`,
-        )
-        commentPreparingConflict(prNumber, oldHead, detail)
-        return 'waiting'
-      }
       await evict(
         prNumber,
         `Rebase onto \`${TARGET_BRANCH}\` conflicted.\n\n${detail}\n\nResolve the conflict locally, force-push your branch, and re-add \`${READY_LABEL}\`.`,
@@ -1266,19 +1094,6 @@ async function syncBranchAndWatch(
     if (VERIFY_PATCH_ID && oldIds) {
       const newIds = patchIdsOfRange(tmpDir, targetRef, 'HEAD')
       if (oldIds.patchId !== newIds.patchId && oldIds.patchIdU0 !== newIds.patchIdU0) {
-        if (preparing) {
-          log(
-            `Refusing to push preparing PR #${prNumber} (${oldHead.slice(0, 7)}): rebase changed zero-context patch-id (${oldIds.patchId} -> ${newIds.patchId}, u0 ${oldIds.patchIdU0} -> ${newIds.patchIdU0}). Keeping transaction lock (${PROCESSING_LABEL}) for in-lock resync and evidence replay.`,
-          )
-          commentPreparingConflict(
-            prNumber,
-            oldHead,
-            `- patch-id: \`${oldIds.patchId}\` -> \`${newIds.patchId}\`\n- patch-id (u0): \`${oldIds.patchIdU0}\` -> \`${newIds.patchIdU0}\``,
-            `Rebase onto \`${TARGET_BRANCH}\` changed zero-context patch-id (\`u0\`) while holding the merge-queue transaction lock (\`${PROCESSING_LABEL}\` + \`${READY_LABEL}\` + \`${PREPARING_LABEL}\`), so the branch was NOT force-pushed.`,
-            `Resync onto \`${TARGET_BRANCH}\` locally, push to this branch while keeping the transaction lock (\`${PROCESSING_LABEL}\` + \`${READY_LABEL}\` + \`${PREPARING_LABEL}\`), and replay/re-publish evidence before removing \`${PREPARING_LABEL}\`.`,
-          )
-          return 'waiting'
-        }
         log(
           `Refusing to push PR #${prNumber}: rebase changed zero-context patch-id (${oldIds.patchId} -> ${newIds.patchId}, u0 ${oldIds.patchIdU0} -> ${newIds.patchIdU0}).`,
         )
@@ -1307,12 +1122,6 @@ async function syncBranchAndWatch(
     if (!pushRes.ok) {
       const pushErr = sanitizeSecret(pushRes.stderr || pushRes.stdout)
       if (/stale info|rejected|non-fast-forward|fetch first/i.test(pushErr)) {
-        if (preparing) {
-          log(
-            `Force-with-lease push rejected for preparing PR #${prNumber} (branch moved concurrently). Keeping transaction lock (${PROCESSING_LABEL}) for next pass: ${pushErr.split('\n')[0]}`,
-          )
-          return 'waiting'
-        }
         log(
           `Force-with-lease push rejected for PR #${prNumber} (branch moved concurrently). Releasing claim for next pass: ${pushErr.split('\n')[0]}`,
         )
@@ -1322,19 +1131,7 @@ async function syncBranchAndWatch(
       throw new Error(`git push --force-with-lease failed for PR #${prNumber}: ${pushErr}`)
     }
 
-    const nextStep = preparing
-      ? 'holding transaction lock without merging'
-      : REQUIRE_CHECKS
-        ? 'arming auto-merge anyway'
-        : 'attempting direct merge anyway'
-    await waitForHeadOid(prNumber, newHead, nextStep)
-
-    if (preparing) {
-      log(
-        `Rebased preparing PR #${prNumber} onto ${TARGET_BRANCH}: ${oldHead.slice(0, 7)} -> ${newHead.slice(0, 7)}. Holding transaction lock (${PREPARING_LABEL}); not merging.`,
-      )
-      return 'acted'
-    }
+    await waitForHeadOid(prNumber, newHead, REQUIRE_CHECKS ? 'arming auto-merge anyway' : 'attempting direct merge anyway')
 
     if (!REQUIRE_CHECKS) {
       log(`Rebased PR #${prNumber} onto ${TARGET_BRANCH}: ${oldHead.slice(0, 7)} -> ${newHead.slice(0, 7)}.`)
@@ -1355,344 +1152,10 @@ async function syncBranchAndWatch(
   }
 }
 
-// ---- express preemption of uncommitted preparing PRs ----
+// ---- admissions ----
 
-async function directMergeExpressPr(
-  inFlight: PrSnapshot,
-  expr: PrSnapshot,
-  headRefOid: string,
-  depth: number,
-): Promise<'merged' | 'evicted' | 'skipped'> {
-  logAction(
-    `direct merge express PR #${expr.number} (--${MERGE_METHOD} --delete-branch --match-head-commit ${headRefOid}) while keeping preparing PR #${inFlight.number} locked`,
-  )
-  if (DRY_RUN) return 'merged'
-  try {
-    gh([
-      'pr',
-      'merge',
-      String(expr.number),
-      `--${MERGE_METHOD}`,
-      '--delete-branch',
-      '--match-head-commit',
-      headRefOid,
-    ])
-  } catch (err) {
-    const message = errorText(err)
-    log(`Direct merge failed for express PR #${expr.number} (${headRefOid.slice(0, 7)}): ${message.split('\n')[0]}`)
-    if (/403|forbidden|resource not accessible|permission|not authorized|must have write access/i.test(message)) {
-      throw err
-    }
-    let isConflicting = /conflict|not mergeable|merge conflict/i.test(message)
-    if (!isConflicting) {
-      try {
-        const current = ghJson<{ mergeable: string; mergeStateStatus: string }>([
-          'pr',
-          'view',
-          String(expr.number),
-          '--json',
-          'mergeable,mergeStateStatus',
-        ])
-        if (current.mergeable === 'CONFLICTING' || current.mergeStateStatus === 'DIRTY') {
-          isConflicting = true
-        }
-      } catch {
-        // Unable to inspect mergeability; skip so next pass retries without hurting inFlight.
-      }
-    }
-    if (isConflicting) {
-      await evict(
-        expr.number,
-        `Direct merge onto \`${TARGET_BRANCH}\` failed because the PR is conflicting. Resolve the conflict manually, then re-add \`${READY_LABEL}\`.`,
-        'conflict',
-        headRefOid,
-        depth,
-        false,
-      )
-      return 'evicted'
-    }
-    log(`Leaving express PR #${expr.number} queued for retry without disturbing preparing PR #${inFlight.number}.`)
-    return 'skipped'
-  }
-  log(
-    `Directly merged express PR #${expr.number} (--${MERGE_METHOD}, head=${headRefOid.slice(0, 7)}) in place while keeping preparing PR #${inFlight.number} locked.`,
-  )
-  removeLabel(expr.number, READY_LABEL)
-  if (labelNamesOf(expr.labels).includes(PROCESSING_LABEL)) {
-    removeLabel(expr.number, PROCESSING_LABEL)
-  }
-  return 'merged'
-}
-
-async function yieldInFlightForExpressPr(
-  inFlight: PrSnapshot,
-  expr: PrSnapshot,
-  headRefOid: string,
-  depth: number,
-  existingRollup: CommitRollup | null,
-  autoMergeDisarmed: boolean,
-): Promise<'async_yielded' | 'skipped'> {
-  if (inFlight.autoMergeRequest && !disableAutoMerge(inFlight.number)) {
-    log(
-      `Could not disable auto-merge on preparing PR #${inFlight.number} before async preemption for express PR #${expr.number}. Skipping for this pass.`,
-    )
-    return 'skipped'
-  }
-  inFlight.autoMergeRequest = null
-  log(
-    `Preempting preparing PR #${inFlight.number} (temporarily yielding "${PROCESSING_LABEL}", retaining "${PREPARING_LABEL}" + "${READY_LABEL}") for express PR #${expr.number} "${expr.title}".`,
-  )
-  removeLabel(inFlight.number, PROCESSING_LABEL)
-  addLabel(expr.number, PROCESSING_LABEL)
-  if (!expr.autoMergeRequest || autoMergeDisarmed) {
-    const armRes = enableAutoMerge(expr.number, headRefOid, existingRollup)
-    if (armRes === 'merged') {
-      removeLabel(expr.number, PROCESSING_LABEL)
-      removeLabel(expr.number, READY_LABEL)
-      await dequeue(depth + 1, String(expr.number))
-    }
-  }
-  return 'async_yielded'
-}
-
-async function syncExpressPreemptPr(
-  inFlight: PrSnapshot,
-  expr: PrSnapshot,
-  depth: number,
-): Promise<'merged' | 'evicted' | 'skipped' | 'async_yielded'> {
-  if (DRY_RUN) {
-    if (!REQUIRE_CHECKS) {
-      logAction(
-        `synchronously preempt preparing PR #${inFlight.number} to rebase and direct-merge express PR #${expr.number} (${expr.headRefName}) onto ${TARGET_BRANCH}`,
-      )
-      return 'merged'
-    }
-    logAction(
-      `preempt preparing PR #${inFlight.number} for express PR #${expr.number} (${expr.headRefName}) onto ${TARGET_BRANCH}`,
-    )
-    return 'async_yielded'
-  }
-
-  let autoMergeDisarmed = false
-  if (expr.autoMergeRequest && expr.mergeStateStatus === 'BEHIND') {
-    if (!disableAutoMerge(expr.number)) {
-      log(
-        `Could not disable auto-merge on express PR #${expr.number} before rebasing. Skipping for this pass without disturbing preparing PR #${inFlight.number}.`,
-      )
-      return 'skipped'
-    }
-    autoMergeDisarmed = true
-  }
-
-  const tmpDir = mkdtempSync(join(tmpdir(), 'mq-express-'))
-  try {
-    const serverUrl = (process.env.GITHUB_SERVER_URL || 'https://github.com').replace(/\/+$/, '')
-    const remoteUrl = process.env.MQ_GIT_REMOTE_URL || `${serverUrl}/${REPO}.git`
-    git(tmpDir, ['init', '--quiet'])
-    git(tmpDir, ['remote', 'add', 'origin', remoteUrl])
-    git(tmpDir, ['config', 'user.name', 'merge-queue[bot]'])
-    git(tmpDir, ['config', 'user.email', 'merge-queue[bot]@users.noreply.github.com'])
-    git(
-      tmpDir,
-      [
-        'fetch',
-        '--no-tags',
-        'origin',
-        `refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}`,
-        `refs/heads/${expr.headRefName}:refs/remotes/origin/${expr.headRefName}`,
-      ],
-      { auth: true },
-    )
-
-    const targetRef = `refs/remotes/origin/${TARGET_BRANCH}`
-    const headRef = `refs/remotes/origin/${expr.headRefName}`
-    const oldHead = git(tmpDir, ['rev-parse', headRef])
-
-    if (isGitAncestor(tmpDir, targetRef, headRef)) {
-      log(`Express PR #${expr.number} is already up to date with ${TARGET_BRANCH} (skipping rebase).`)
-      const mergeable = await resolveMergeable(expr.number, expr.mergeable)
-      if (mergeable === 'CONFLICTING') {
-        await evict(
-          expr.number,
-          `PR #${expr.number} is reported CONFLICTING against \`${TARGET_BRANCH}\` by GitHub. Resolve the conflict manually, then re-add \`${READY_LABEL}\`.`,
-          'conflict',
-          oldHead,
-          depth,
-          false,
-        )
-        return 'evicted'
-      }
-
-      if (!REQUIRE_CHECKS) {
-        return await directMergeExpressPr(inFlight, expr, oldHead, depth)
-      }
-
-      let rollup: CommitRollup | null = null
-      try {
-        rollup = readCommitRollup(oldHead)
-      } catch (err) {
-        log(
-          `Could not read status checks for express PR #${expr.number} (${oldHead.slice(0, 7)}): ${errorText(err).split('\n')[0]}. Falling back to async preemption handoff.`,
-        )
-      }
-
-      if (rollup) {
-        const failing = rollup.checks.filter((c) => c.bucket === 'fail')
-        const cancelled = rollup.checks.filter((c) => c.bucket === 'cancelled')
-        const pending = rollup.checks.filter((c) => c.bucket === 'pending')
-        if (failing.length > 0) {
-          const names = failing.map((c) => c.name).join(', ')
-          await evict(
-            expr.number,
-            `Check(s) failed on express PR #${expr.number}: ${names}. Fix the failing check(s), then re-add \`${READY_LABEL}\`.`,
-            'checks_failed',
-            oldHead,
-            depth,
-            false,
-          )
-          return 'evicted'
-        }
-        if (cancelled.length === 0 && pending.length === 0 && rollup.checks.length > 0) {
-          log(
-            `Express PR #${expr.number} is already up to date with ${TARGET_BRANCH} and has ${rollup.checks.length} passing check(s); synchronously preempting preparing PR #${inFlight.number} without releasing its lock.`,
-          )
-          return await directMergeExpressPr(inFlight, expr, oldHead, depth)
-        }
-      }
-
-      return await yieldInFlightForExpressPr(inFlight, expr, oldHead, depth, rollup, autoMergeDisarmed)
-    }
-
-    if (expr.autoMergeRequest && !autoMergeDisarmed) {
-      if (!disableAutoMerge(expr.number)) {
-        log(
-          `Could not disable auto-merge on express PR #${expr.number} before rebasing. Skipping for this pass without disturbing preparing PR #${inFlight.number}.`,
-        )
-        return 'skipped'
-      }
-      autoMergeDisarmed = true
-    }
-
-    git(tmpDir, ['checkout', '--quiet', '--detach', headRef])
-    const oldIds = VERIFY_PATCH_ID ? patchIdsOfRange(tmpDir, targetRef, 'HEAD') : null
-
-    const rebaseRes = tryGit(tmpDir, ['rebase', targetRef])
-    if (!rebaseRes.ok) {
-      const unmerged = tryGit(tmpDir, ['diff', '--name-only', '--diff-filter=U'])
-      const conflictFiles = unmerged.ok
-        ? unmerged.stdout
-            .split('\n')
-            .map((line) => line.trim())
-            .filter(Boolean)
-        : []
-      tryGit(tmpDir, ['rebase', '--abort'])
-      const detail =
-        conflictFiles.length > 0
-          ? `Conflicting files:\n${conflictFiles.map((file) => `- \`${file}\``).join('\n')}`
-          : `Git rebase error: ${sanitizeSecret(rebaseRes.stderr || rebaseRes.stdout).split('\n')[0]}`
-      await evict(
-        expr.number,
-        `Rebase onto \`${TARGET_BRANCH}\` conflicted.\n\n${detail}\n\nResolve the conflict locally, force-push your branch, and re-add \`${READY_LABEL}\`.`,
-        'conflict',
-        oldHead,
-        depth,
-        false,
-      )
-      return 'evicted'
-    }
-
-    const newHead = git(tmpDir, ['rev-parse', 'HEAD'])
-
-    if (VERIFY_PATCH_ID && oldIds) {
-      const newIds = patchIdsOfRange(tmpDir, targetRef, 'HEAD')
-      if (oldIds.patchId !== newIds.patchId && oldIds.patchIdU0 !== newIds.patchIdU0) {
-        log(
-          `Refusing to push express PR #${expr.number}: rebase changed zero-context patch-id (${oldIds.patchId} -> ${newIds.patchId}, u0 ${oldIds.patchIdU0} -> ${newIds.patchIdU0}).`,
-        )
-        await evict(
-          expr.number,
-          `Rebase onto \`${TARGET_BRANCH}\` changed zero-context patch-id; re-verify/re-capture evidence on updated branch before re-queueing.\n\n- patch-id: \`${oldIds.patchId}\` -> \`${newIds.patchId}\`\n- patch-id (u0): \`${oldIds.patchIdU0}\` -> \`${newIds.patchIdU0}\``,
-          'patch_changed',
-          oldHead,
-          depth,
-          false,
-        )
-        return 'evicted'
-      }
-    }
-
-    if (REQUIRE_CHECKS && inFlight.autoMergeRequest) {
-      if (!disableAutoMerge(inFlight.number)) {
-        log(
-          `Could not disable auto-merge on preparing PR #${inFlight.number} before async preemption for express PR #${expr.number}. Skipping for this pass.`,
-        )
-        return 'skipped'
-      }
-      inFlight.autoMergeRequest = null
-    }
-
-    const pushRes = tryGit(
-      tmpDir,
-      [
-        'push',
-        `--force-with-lease=refs/heads/${expr.headRefName}:${oldHead}`,
-        'origin',
-        `HEAD:refs/heads/${expr.headRefName}`,
-      ],
-      { auth: true },
-    )
-    if (!pushRes.ok) {
-      const pushErr = sanitizeSecret(pushRes.stderr || pushRes.stdout)
-      if (/stale info|rejected|non-fast-forward|fetch first/i.test(pushErr)) {
-        log(
-          `Force-with-lease push rejected for express PR #${expr.number} (branch moved concurrently). Skipping for this pass without disturbing preparing PR #${inFlight.number}: ${pushErr.split('\n')[0]}`,
-        )
-        return 'skipped'
-      }
-      throw new Error(`git push --force-with-lease failed for express PR #${expr.number}: ${pushErr}`)
-    }
-
-    await waitForHeadOid(
-      expr.number,
-      newHead,
-      REQUIRE_CHECKS ? 'arming auto-merge anyway' : 'attempting direct merge anyway',
-    )
-
-    if (!REQUIRE_CHECKS) {
-      log(
-        `Rebased express PR #${expr.number} onto ${TARGET_BRANCH}: ${oldHead.slice(0, 7)} -> ${newHead.slice(0, 7)}. Synchronously preempting preparing PR #${inFlight.number}.`,
-      )
-      return await directMergeExpressPr(inFlight, expr, newHead, depth)
-    }
-
-    log(
-      `Rebased express PR #${expr.number} onto ${TARGET_BRANCH}: ${oldHead.slice(0, 7)} -> ${newHead.slice(0, 7)}. Yielding preparing PR #${inFlight.number} for async checks.`,
-    )
-    return await yieldInFlightForExpressPr(inFlight, expr, newHead, depth, null, true)
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true })
-  }
-}
-
-async function tryPreemptPreparingInFlight(
-  inFlight: PrSnapshot,
-  depth: number,
-  excludePr: string,
-): Promise<'none' | 'sync_merged' | 'async_yielded'> {
-  if (PRIORITY_LABEL === '') return 'none'
-  const inFlightLabels = labelNamesOf(inFlight.labels)
-  if (
-    !isPreparing(inFlightLabels) ||
-    !inFlightLabels.includes(READY_LABEL) ||
-    findBlockLabel(inFlight.labels, BLOCK_LABELS) ||
-    inFlight.isDraft ||
-    (REQUIRE_REVIEW &&
-      (inFlight.reviewDecision === 'CHANGES_REQUESTED' || inFlight.reviewDecision === 'REVIEW_REQUIRED'))
-  ) {
-    return 'none'
-  }
-
-  const prs = ghJson<PrSnapshot[]>([
+function listOpenPrs(label: string): PrSnapshot[] {
+  return ghJson<PrSnapshot[]>([
     'pr',
     'list',
     '--state',
@@ -1700,100 +1163,207 @@ async function tryPreemptPreparingInFlight(
     '--base',
     TARGET_BRANCH,
     '--label',
-    READY_LABEL,
+    label,
     '--limit',
     '100',
     '--json',
     PR_VIEW_FIELDS,
   ])
+}
 
-  const expressCandidates = prs.filter(
-    (pr) =>
-      pr.number !== inFlight.number &&
-      String(pr.number) !== String(excludePr) &&
-      isExpressPr(labelNamesOf(pr.labels)),
+function readySinceOf(pr: PrSnapshot): string {
+  return getLatestLabelTimestamp(pr.number, READY_LABEL) ?? pr.createdAt
+}
+
+function isHeldByPeople(pr: PrSnapshot): boolean {
+  return (
+    findBlockLabel(pr.labels, BLOCK_LABELS) !== null ||
+    pr.isDraft ||
+    (REQUIRE_REVIEW && (pr.reviewDecision === 'CHANGES_REQUESTED' || pr.reviewDecision === 'REVIEW_REQUIRED'))
   )
-  if (expressCandidates.length === 0) return 'none'
+}
 
-  const ranked = sortCandidates(
-    expressCandidates.map((pr) => ({
-      ...pr,
-      tier: 0 as const,
-      readySince: getCandidateTimelineInfo(pr.number, pr.createdAt).readySince,
-    })),
-  )
+/** The entry decides for a coordinated PR; labels decide only for a PR nobody coordinates. */
+function mayLand(pr: PrSnapshot, entry: Entry | undefined): boolean {
+  const labels = labelNamesOf(pr.labels)
+  if (entry) return entry.phase === 'committed' && !labels.includes(REQUIRES_ACTION_LABEL)
+  return labels.includes(READY_LABEL) && !isPreparing(labels)
+}
 
-  for (const item of ranked) {
-    if (item.autoMergeRequest && findBlockLabel(item.labels, BLOCK_LABELS)) {
-      disableAutoMerge(item.number)
-    }
+function participantOf(pr: PrSnapshot, entry: Entry | undefined): Participant {
+  const labels = labelNamesOf(pr.labels)
+  const phase: Phase = isHeldByPeople(pr) ? 'away' : (entry?.phase ?? (mayLand(pr, entry) ? 'committed' : 'verifying'))
+  return {
+    pr: pr.number,
+    head: pr.headRefOid,
+    at: entry?.enteredAt ?? readySinceOf(pr),
+    key: entry?.key ?? `${REPO}/${pr.number}`,
+    phase,
+    express: isExpressPr(labels, entry),
+  }
+}
+
+interface QueuePlan {
+  readonly turns: readonly { readonly pr: PrSnapshot; readonly at: string }[]
+  readonly waits: ReadonlyMap<number, readonly number[]>
+  readonly notLanding: ReadonlySet<number>
+}
+
+function rebaseAdmitted(dir: string, pr: PrSnapshot, target: string): string | null {
+  git(dir, ['checkout', '--quiet', '--detach', pr.headRefOid])
+  const before = patchIdsOfRange(dir, target, 'HEAD')
+  if (!tryGit(dir, ['rebase', target]).ok) {
+    tryGit(dir, ['rebase', '--abort'])
+    return null
+  }
+  if (!samePatch(before, patchIdsOfRange(dir, target, 'HEAD'))) return null
+  const head = git(dir, ['rev-parse', 'HEAD'])
+  const branch = `refs/heads/${pr.headRefName}`
+  const pushed = tryGit(dir, ['push', `--force-with-lease=${branch}:${pr.headRefOid}`, 'origin', `HEAD:${branch}`], {
+    auth: true,
+  })
+  if (pushed.ok) return head
+  log(`PR #${pr.number} moved while it was being rebased; its next push recomputes the admission.`)
+  return pr.headRefOid
+}
+
+/**
+ * Orders the queue and, whenever a coordinated PR or an open express PR could make another PR wait, compares
+ * every branch again and publishes who may go on. Runs on every queue event, so a new commit on any
+ * taking-part branch is compared afresh.
+ */
+async function planQueue(): Promise<QueuePlan> {
+  const ready = listOpenPrs(READY_LABEL)
+  const labelledExpress = ready.length > 0 && PRIORITY_LABEL !== '' ? listOpenPrs(PRIORITY_LABEL) : []
+  const expressOpen = labelledExpress.some((pr) => isExpressPr(labelNamesOf(pr.labels), undefined))
+  const comparesBranches = ready.some((pr) => {
+    const labels = labelNamesOf(pr.labels)
+    const coordinated = isPreparing(labels) || hasLabel(labels, COORDINATED_LABEL)
+    return coordinated || (expressOpen && !isExpressPr(labels, undefined))
+  })
+  if (!comparesBranches) {
+    const turns = ready
+      .map((pr) => ({ pr, own: participantOf(pr, undefined) }))
+      .sort((a, b) => compareTurn(a.own, b.own))
+      .map(({ pr, own }) => ({ pr, at: own.at }))
+    return { turns, waits: new Map(), notLanding: new Set() }
   }
 
-  let mergedCount = 0
-  for (const next of ranked) {
-    const blockLabel = findBlockLabel(next.labels, BLOCK_LABELS)
-    if (blockLabel) {
-      log(
-        `Skipping express PR #${next.number} "${next.title}": labeled \`${blockLabel}\`. It stays queued and becomes eligible once removed.`,
-      )
-      continue
-    }
-    if (next.isDraft) {
-      log(
-        `Skipping express PR #${next.number} "${next.title}": still a draft. It stays queued and becomes eligible when marked ready for review.`,
-      )
-      continue
-    }
-    if (REQUIRE_REVIEW) {
-      if (next.reviewDecision === 'CHANGES_REQUESTED') {
-        await evict(
-          next.number,
-          `A reviewer has requested changes (reviewDecision=CHANGES_REQUESTED), so native auto-merge can never complete this PR. Address the review (or have it dismissed), then re-add \`${READY_LABEL}\`.`,
-          'review_blocked',
-          next.headRefOid,
-          depth,
-          false,
-        )
-        continue
+  const known = new Map(ready.map((pr) => [pr.number, pr]))
+  for (const pr of labelledExpress) known.set(pr.number, pr)
+
+  const dir = mkdtempSync(join(tmpdir(), 'mq-admission-'))
+  try {
+    const serverUrl = (process.env.GITHUB_SERVER_URL || 'https://github.com').replace(/\/+$/, '')
+    git(dir, ['init', '--quiet'])
+    git(dir, ['remote', 'add', 'origin', process.env.MQ_GIT_REMOTE_URL || `${serverUrl}/${REPO}.git`])
+    git(dir, ['config', 'user.name', 'merge-queue[bot]'])
+    git(dir, ['config', 'user.email', 'merge-queue[bot]@users.noreply.github.com'])
+    const target = `refs/remotes/origin/${TARGET_BRANCH}`
+    git(
+      dir,
+      [
+        'fetch',
+        '--no-tags',
+        'origin',
+        `refs/heads/${TARGET_BRANCH}:${target}`,
+        `+${ENTRY_REF_PREFIX}*:${ENTRY_REF_PREFIX}*`,
+        '+refs/merge-queue/*:refs/merge-queue/*',
+      ],
+      { auth: true },
+    )
+    const entries = new Map<number, Entry>()
+    for (const entry of readEntries(dir, (name) => log(`Ignoring unreadable queue entry ${name}.`))) {
+      if (!known.has(entry.pr)) {
+        const pr = viewPr(entry.pr)
+        if (pr.state !== 'OPEN' || pr.baseRefName !== TARGET_BRANCH) continue
+        known.set(pr.number, pr)
       }
-      if (next.reviewDecision === 'REVIEW_REQUIRED') {
-        log(
-          `Skipping express PR #${next.number} "${next.title}": reviewDecision=REVIEW_REQUIRED. It stays queued and becomes eligible once approved.`,
-        )
-        continue
-      }
-    }
-    if (isForkPr(next)) {
-      const headDesc =
-        next.headRepository && next.headRepositoryOwner
-          ? `${next.headRepositoryOwner.login}/${next.headRepository.name}`
-          : 'fork repository'
-      await evict(
-        next.number,
-        `Fork pull requests (\`${headDesc}\`) cannot be rebased by the merge queue. Rebase against \`${TARGET_BRANCH}\` manually or open a branch in \`${REPO}\`, then re-add \`${READY_LABEL}\`.`,
-        'fork_pr',
-        next.headRefOid,
-        depth,
-        false,
-      )
-      continue
+      entries.set(entry.pr, entry)
     }
 
-    const outcome = await syncExpressPreemptPr(inFlight, next, depth)
-    if (outcome === 'async_yielded') return 'async_yielded'
-    if (outcome === 'merged') mergedCount++
+    const snaps = new Map<number, PrSnapshot>()
+    const participants: Participant[] = []
+    for (const pr of known.values()) {
+      const entry = entries.get(pr.number)
+      const labels = labelNamesOf(pr.labels)
+      if (!entry && !labels.includes(READY_LABEL) && !isExpressPr(labels, undefined)) continue
+      const source = isForkPr(pr) ? `refs/pull/${pr.number}/head` : `refs/heads/${pr.headRefName}`
+      const fetched = tryGit(dir, ['fetch', '--no-tags', 'origin', source], { auth: true })
+      if (!fetched.ok) {
+        if (viewPr(pr.number).state !== 'OPEN') continue
+        throw new Error(`git fetch of PR #${pr.number} failed: ${sanitizeSecret(fetched.stderr)}`)
+      }
+      const head = git(dir, ['rev-parse', 'FETCH_HEAD'])
+      const snap = { ...pr, headRefOid: head }
+      const own = participantOf(snap, entry)
+      const active = [entry?.updatedAt ?? own.at, git(dir, ['log', '-1', '--format=%cI', head])]
+      const idleMinutes = (Date.now() - Math.max(...active.map((at) => Date.parse(at)))) / 60000
+      const lapsed = own.phase === 'verifying' && idleMinutes >= STALE_AFTER_MINUTES
+      if (lapsed) log(`PR #${pr.number} shows no activity for ${Math.round(idleMinutes)}m; it keeps its number but holds nobody back.`)
+      snaps.set(pr.number, snap)
+      participants.push(lapsed ? { ...own, phase: 'away' } : own)
+    }
+
+    const comparer = new BranchComparer(dir, target)
+    const waits = decide(participants, (a, b) => comparer.clash(a.head, b.head))
+    const before = readGrants(dir, TARGET_BRANCH)
+    const grants: Record<string, Grant> = {}
+    for (const own of participants) {
+      const waitingFor = waits.get(own.pr) ?? []
+      const state = waitingFor.length === 0 ? 'admitted' : 'waiting'
+      let head = own.head
+      let base: Grant['base'] = comparer.fitsTarget(head) ? 'clean' : 'conflict'
+      const startsNow = own.phase === 'verifying' && state === 'admitted' && before[own.pr]?.state !== 'admitted'
+      const snap = snaps.get(own.pr)
+      if (snap && startsNow && entries.has(own.pr) && base === 'clean' && !isGitAncestor(dir, target, head)) {
+        logAction(`rebase newly admitted PR #${own.pr} onto ${TARGET_BRANCH}`)
+        if (!DRY_RUN) {
+          const rebased = rebaseAdmitted(dir, snap, target)
+          if (rebased === null) base = 'conflict'
+          else head = rebased
+        }
+      }
+      grants[own.pr] = { head, state, waitingFor, express: own.express, base }
+      log(`PR #${own.pr}: ${state}${waitingFor.length > 0 ? ` for ${waitingFor.map((n) => `#${n}`).join(', ')}` : ''}, ${base} against ${TARGET_BRANCH}.`)
+    }
+    publishGrants(dir, target, before, grants)
+
+    const turns = [...participants]
+      .sort(compareTurn)
+      .flatMap((own) => {
+        const pr = snaps.get(own.pr)
+        return pr && mayLand(pr, entries.get(own.pr)) ? [{ pr, at: own.at }] : []
+      })
+    const landing = new Set(turns.map(({ pr }) => pr.number).filter((pr) => (waits.get(pr) ?? []).length === 0))
+    return { turns, waits, notLanding: new Set(participants.map((own) => own.pr).filter((pr) => !landing.has(pr))) }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
+}
 
-  return mergedCount > 0 ? 'sync_merged' : 'none'
+/** Plans the queue, then takes the landing slot away from a PR that is not committed or has to wait. */
+async function planAndFindLanding(): Promise<{ readonly plan: QueuePlan; readonly inFlight: PrSnapshot | null }> {
+  const plan = await planQueue()
+  const inFlight = findInFlightPr()
+  if (!inFlight || !plan.notLanding.has(inFlight.number)) return { plan, inFlight }
+  if (inFlight.autoMergeRequest && !disableAutoMerge(inFlight.number)) return { plan, inFlight }
+  log(`PR #${inFlight.number} may not land now; releasing the landing slot.`)
+  removeLabel(inFlight.number, PROCESSING_LABEL)
+  return { plan, inFlight: null }
+}
+
+function publishGrants(dir: string, target: string, before: Grants, grants: Grants): void {
+  if (JSON.stringify(before) === JSON.stringify(grants)) return
+  logAction(`publish admissions to ${admissionRef(TARGET_BRANCH)}`)
+  if (DRY_RUN) return
+  const commit = git(dir, ['commit-tree', `${target}^{tree}`, '-m', renderGrants(grants)])
+  git(dir, ['push', '--force', 'origin', `${commit}:${admissionRef(TARGET_BRANCH)}`], { auth: true })
 }
 
 // ---- in-flight maintenance ----
 
-async function maintainInFlight(
-  prNumber: PrNumber,
-  depth = 0,
-  forceGitAncestryCheck = false,
-): Promise<MaintainResult> {
+async function maintainInFlight(prNumber: PrNumber, depth = 0): Promise<MaintainResult> {
   let snap: PrSnapshot
   try {
     snap = viewPr(prNumber)
@@ -1875,23 +1445,12 @@ async function maintainInFlight(
     autoMergeRequest: status.autoMergeRequest,
   }
 
-  const preparing = isPreparing(labelNames)
-  if (preparing && updatedSnap.autoMergeRequest) {
-    disableAutoMerge(prNumber)
-    updatedSnap.autoMergeRequest = null
-  }
-
   const isConflictingOrDirty = mergeable === 'CONFLICTING' || status.mergeStateStatus === 'DIRTY'
 
   // Check authoritative git ancestry BEFORE trusting GitHub's CONFLICTING/DIRTY cache:
   // if origin/<target> is already an ancestor of head, GitHub's CONFLICTING/DIRTY is stale cache
   // and must never stamp a false conflict marker or evict.
-  if (
-    status.mergeStateStatus === 'BEHIND' ||
-    COMMAND === 'dequeue' ||
-    forceGitAncestryCheck ||
-    (preparing && isConflictingOrDirty)
-  ) {
+  if (status.mergeStateStatus === 'BEHIND' || COMMAND === 'dequeue') {
     log(
       status.mergeStateStatus === 'BEHIND'
         ? `In-flight PR #${prNumber} is BEHIND \`${TARGET_BRANCH}\`. Rebasing onto latest \`${TARGET_BRANCH}\`.`
@@ -1904,22 +1463,12 @@ async function maintainInFlight(
       return { outcome: 'idle' }
     }
     if (syncOutcome === 'acted') return { outcome: 'acted', snap: updatedSnap }
-    if (preparing) {
-      return { outcome: 'waiting', snap: updatedSnap, rollup: null }
-    }
     if (isConflictingOrDirty) {
       log(
         `In-flight PR #${prNumber} is already up to date with \`${TARGET_BRANCH}\` in git, but GitHub still reports ${mergeable}/${status.mergeStateStatus}. Waiting for GitHub mergeability cache to converge.`,
       )
       return { outcome: 'waiting', snap: updatedSnap, rollup: null }
     }
-  }
-
-  if (preparing) {
-    log(
-      `In-flight PR #${prNumber} carries "${PREPARING_LABEL}" (head=${updatedSnap.headRefOid.slice(0, 7)}). Holding transaction lock without evaluating CI or merging.`,
-    )
-    return { outcome: 'waiting', snap: updatedSnap, rollup: null }
   }
 
   if (isConflictingOrDirty) {
@@ -2005,7 +1554,10 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
     return
   }
 
-  const inFlight = findInFlightPr()
+  const {
+    plan: { turns, waits },
+    inFlight,
+  } = await planAndFindLanding()
   if (inFlight) {
     if (DRY_RUN && depth > 0) {
       log(`[dry-run] claim on PR #${inFlight.number} would have been released by the previous step; stopping re-entry.`)
@@ -2017,66 +1569,33 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
       )
       return
     }
-    if (isPreparing(labelNamesOf(inFlight.labels)) && PRIORITY_LABEL !== '') {
-      const preemptOutcome = await tryPreemptPreparingInFlight(inFlight, depth, excludePr)
-      if (preemptOutcome === 'async_yielded') return
-      if (preemptOutcome === 'sync_merged') {
-        log(
-          `Synchronously merged Tier-0 express PR(s) while keeping preparing PR #${inFlight.number} locked; immediately maintaining PR #${inFlight.number} onto latest ${TARGET_BRANCH}.`,
-        )
-        await maintainInFlight(inFlight.number, depth + 1, true)
-        return
-      }
-    }
     log(`Already in flight: PR #${inFlight.number}. Re-evaluating instead of no-op'ing.`)
     await maintainInFlight(inFlight.number, depth)
     return
   }
 
-  const prs = ghJson<PrSnapshot[]>([
-    'pr',
-    'list',
-    '--state',
-    'open',
-    '--base',
-    TARGET_BRANCH,
-    '--label',
-    READY_LABEL,
-    '--limit',
-    '100',
-    '--json',
-    PR_VIEW_FIELDS,
-  ])
-
-  const candidates = prs.filter((pr) => String(pr.number) !== String(excludePr))
+  const candidates = turns.filter(({ pr }) => String(pr.number) !== String(excludePr))
   if (candidates.length === 0) {
     log(
-      prs.length > 0
+      turns.length > 0
         ? `Queue is empty apart from just-released PR #${excludePr} (excluded this pass; search index lags label changes).`
         : 'Queue is empty.',
     )
     return
   }
 
-  // Deterministic 3-tier priority ordering:
-  //   Tier 0: Express priority PRs (PRIORITY_LABEL without PREPARING_LABEL)
-  //   Tier 1: Preempted preparing transactions (PREPARING_LABEL with prior PROCESSING_LABEL >= readySince)
-  //   Tier 2: Standard ready PRs
-  // Within each tier: earliest ready_label timestamp, tie-break by PR number ascending.
-  const withMeta = sortCandidates(candidates.map((pr) => classifyCandidate(pr)))
-
   if (depth === 0) {
-    log(`FIFO queue order: ${withMeta.map((item) => `#${item.number}`).join(', ')}`)
+    log(`Landing order: ${candidates.map(({ pr }) => `#${pr.number}`).join(', ')}`)
   }
 
   // Disarm auto-merge on every blocked candidate immediately.
-  for (const item of withMeta) {
+  for (const { pr: item } of candidates) {
     if (item.autoMergeRequest && findBlockLabel(item.labels, BLOCK_LABELS)) {
       disableAutoMerge(item.number)
     }
   }
 
-  for (const next of withMeta) {
+  for (const { pr: next, at } of candidates) {
     const blockLabel = findBlockLabel(next.labels, BLOCK_LABELS)
     if (blockLabel) {
       log(
@@ -2125,19 +1644,25 @@ async function dequeue(depth = 0, excludePr = ''): Promise<void> {
       continue
     }
 
-    log(`Dequeuing PR #${next.number} "${next.title}" (ready since ${next.readySince})`)
+    const waitingFor = waits.get(next.number) ?? []
+    if (waitingFor.length > 0) {
+      log(`Skipping PR #${next.number} "${next.title}": it conflicts with ${waitingFor.map((n) => `#${n}`).join(', ')}, which must land first.`)
+      continue
+    }
+
+    log(`Dequeuing PR #${next.number} "${next.title}" (queued since ${at})`)
     addLabel(next.number, PROCESSING_LABEL)
     await syncBranchAndWatch(next.number, next, depth)
     return
   }
 
   log(
-    `No eligible PRs: every ready-labeled PR targeting ${TARGET_BRANCH} is blocked, a draft, or awaiting review. Queue stays idle.`,
+    `No eligible PRs: every ready-labeled PR targeting ${TARGET_BRANCH} is blocked, a draft, awaiting review, or behind a conflicting PR. Queue stays idle.`,
   )
 }
 
 async function checkCompletion(): Promise<void> {
-  const inFlight = findInFlightPr()
+  const { inFlight } = await planAndFindLanding()
   if (!inFlight) {
     log('Nothing in flight. Nothing to do.')
     return
@@ -2181,12 +1706,7 @@ async function cleanup(): Promise<void> {
   }
 
   if (EVENT_ACTION === 'synchronize') {
-    if (isPreparing(labelNames)) {
-      log(
-        `Synchronize on preparing PR #${EVENT_PR_NUMBER} (head=${snap.headRefOid.slice(0, 7)}); keeping transaction lock (${PROCESSING_LABEL}).`,
-      )
-      return
-    }
+    await planQueue()
     log(`Synchronize on in-flight PR #${EVENT_PR_NUMBER}; head is ${snap.headRefOid.slice(0, 7)}.`)
     if (DRY_RUN) return
     const blockLabel = findBlockLabel(snap.labels, BLOCK_LABELS)
@@ -2219,60 +1739,21 @@ async function cleanup(): Promise<void> {
 }
 
 async function watchdog(): Promise<void> {
-  const inFlight = findInFlightPr()
+  const { inFlight } = await planAndFindLanding()
   if (!inFlight) {
     log('Queue is idle. Trying a dequeue in case ready PRs are still waiting.')
     await dequeue()
     return
   }
 
-  let forceGitAncestryCheck = false
-  if (isPreparing(labelNamesOf(inFlight.labels)) && PRIORITY_LABEL !== '') {
-    const preemptOutcome = await tryPreemptPreparingInFlight(inFlight, 0, '')
-    if (preemptOutcome === 'async_yielded') return
-    if (preemptOutcome === 'sync_merged') {
-      forceGitAncestryCheck = true
-    }
-  }
-
-  const result = await maintainInFlight(inFlight.number, 0, forceGitAncestryCheck)
+  const result = await maintainInFlight(inFlight.number)
   if (result.outcome !== 'waiting' || !result.snap) {
     log(`Watchdog finished after maintainInFlight (outcome=${result.outcome}) for PR #${inFlight.number}.`)
     return
   }
 
-  const preparing = isPreparing(labelNamesOf(result.snap.labels))
-  let committedDate = result.rollup?.committedDate ?? null
-  if (preparing && !committedDate) {
-    try {
-      committedDate = readCommitRollup(result.snap.headRefOid).committedDate
-    } catch (err) {
-      log(
-        `Warning: could not read head commit date for PR #${inFlight.number} (${result.snap.headRefOid.slice(0, 7)}): ${errorText(err).split('\n')[0]}. Using processing_label/createdAt.`,
-      )
-    }
-  }
-
-  const claimedAt = getClaimedAt(inFlight.number, committedDate, result.snap.createdAt, preparing)
+  const claimedAt = getClaimedAt(inFlight.number, result.rollup?.committedDate ?? null, result.snap.createdAt)
   const elapsedMinutes = (Date.now() - Date.parse(claimedAt)) / 60000
-
-  if (preparing) {
-    if (Number.isFinite(elapsedMinutes) && elapsedMinutes < STALE_AFTER_MINUTES) {
-      log(
-        `Preparing PR #${inFlight.number} has been active for ${Math.max(0, Math.round(elapsedMinutes))}m (since ${claimedAt}), under the ${STALE_AFTER_MINUTES}m transaction lease timeout.`,
-      )
-      return
-    }
-    await evict(
-      inFlight.number,
-      `Transaction lease timed out after ${Math.max(0, Math.round(elapsedMinutes))} minutes without activity (limit ${STALE_AFTER_MINUTES}m, last activity ${claimedAt}) while holding \`${PREPARING_LABEL}\`. Re-add \`${READY_LABEL}\` when ready to start a new transaction.`,
-      'stale-transaction',
-      result.snap.headRefOid,
-      0,
-      true,
-    )
-    return
-  }
 
   if (Number.isFinite(elapsedMinutes) && elapsedMinutes <= STALE_AFTER_MINUTES) {
     log(

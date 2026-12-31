@@ -17,16 +17,16 @@ on:
         type: string
         default: 'merge-queue: ready'
       processing_label:
-        description: 'System-owned label marking the in-flight PR.'
+        description: 'System-owned label marking the PR that is landing.'
         type: string
         default: 'merge-queue: processing'
       preparing_label:
-        description: 'Label marking an open transaction (hold lock and rebase without merging until removed).'
+        description: 'Label marking a PR that is still being verified: it takes part in the queue but does not land until the label is removed.'
         required: false
         type: string
         default: 'merge-queue: preparing'
       priority_label:
-        description: 'Label marking express priority PRs (without preparing_label) that preempt waiting entries and uncommitted preparing locks. Empty string disables.'
+        description: 'Label marking express PRs: they land first, and queued PRs that conflict with one wait for it before verifying. Empty string disables.'
         required: false
         type: string
         default: 'bug'
@@ -86,8 +86,10 @@ jobs:
     if: >
       github.event_name == 'push' ||
       ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.action == 'labeled' && github.event.label.name == inputs.ready_label) ||
-      ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.action == 'labeled' && inputs.priority_label != '' && github.event.label.name == inputs.priority_label && contains(github.event.pull_request.labels.*.name, inputs.ready_label)) ||
-      ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.action == 'unlabeled' && github.event.label.name == inputs.preparing_label)
+      ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && inputs.priority_label != '' && github.event.label.name == inputs.priority_label) ||
+      ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name == inputs.preparing_label) ||
+      ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.action == 'unlabeled' && github.event.label.name == inputs.ready_label && !contains(github.event.pull_request.labels.*.name, inputs.processing_label)) ||
+      ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && (github.event.action == 'synchronize' || github.event.action == 'closed') && !contains(github.event.pull_request.labels.*.name, inputs.processing_label) && (contains(github.event.pull_request.labels.*.name, inputs.ready_label) || (inputs.priority_label != '' && contains(github.event.pull_request.labels.*.name, inputs.priority_label))))
     concurrency:
       group: merge-queue-${{ github.repository }}
       cancel-in-progress: false
@@ -202,7 +204,7 @@ jobs:
       contains(github.event.pull_request.labels.*.name, inputs.processing_label) &&
       (
         github.event.action == 'closed' ||
-        (github.event.action == 'synchronize' && !contains(github.event.pull_request.labels.*.name, inputs.preparing_label)) ||
+        github.event.action == 'synchronize' ||
         (github.event.action == 'unlabeled' && github.event.label.name == inputs.ready_label) ||
         (github.event.action == 'labeled' && github.event.label.name != inputs.ready_label && github.event.label.name != inputs.processing_label && github.event.label.name != inputs.preparing_label && github.event.label.name != inputs.priority_label)
       )

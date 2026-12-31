@@ -496,7 +496,7 @@ test('FIFO orders strictly by latest ready_label timestamp, fallback createdAt, 
         }),
       ],
     })
-    assertOk(res, /FIFO queue order: #1, #2, #3/)
+    assertOk(res, /Landing order: #1, #2, #3/)
     assert.ok(labelsOf(res.scenario, 1).includes(PROCESSING))
     assert.ok(!labelsOf(res.scenario, 2).includes(PROCESSING))
   } finally {
@@ -1574,810 +1574,6 @@ test('require_checks=true: clean status or auto-merge not allowed with 0 checks 
   assert.ok(!labelsOf(noAutoGreen.scenario, 1).includes(PROCESSING))
 })
 
-// ---- 2-phase transactional merge queue (preparing_label) ----
-
-test('preparing: dequeue acquires lock, rebases onto main when u0 is conserved, disarms auto-merge, and never merges', () => {
-  const fix = createGitFixture()
-  try {
-    // PR 1 edits L5 while main edits L3 (context shift changes full patchId, conserves u0 -> push allowed)
-    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'base.txt'), 'L1\nL2\nL3\nL4\nL5-feat\nL6\nL7\n')
-    git(fix.workDir, ['commit', '-am', 'feat edits L5', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
-    const oldHead1 = fix.headOf('feat-1')
-
-    // main edits L3 (within 3-line context of L5, clean 3-way rebase preserving u0)
-    git(fix.workDir, ['checkout', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'base.txt'), 'L1\nL2\nL3-main\nL4\nL5\nL6\nL7\n')
-    git(fix.workDir, ['commit', '-am', 'main edits L3', '--quiet'])
-    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
-    const mainHead = fix.headOf('main')
-
-    // PR 2 waits behind PR 1 in FIFO order (also preparing)
-    git(fix.workDir, ['checkout', '-b', 'feat-2', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'pr2.txt'), 'pr2\n')
-    git(fix.workDir, ['add', 'pr2.txt'])
-    git(fix.workDir, ['commit', '-m', 'pr2', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-2', '--quiet'])
-    const head2 = fix.headOf('feat-2')
-
-    const res = run(
-      'dequeue',
-      {
-        gitBareRepo: fix.bareDir,
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: oldHead1,
-            labels: [{ name: READY }, { name: PREPARING }],
-            autoMergeRequest: { enabledBy: 'human' },
-          }),
-          pr(2, {
-            headRefName: 'feat-2',
-            headRefOid: head2,
-            labels: [{ name: READY }, { name: PREPARING }],
-          }),
-        ],
-      },
-      { MQ_REQUIRE_CHECKS: 'false', MQ_VERIFY_PATCH_ID: 'true' },
-    )
-    assertOk(res, /Rebased preparing PR #1 onto main.*Holding transaction lock/)
-
-    const newHead1 = fix.headOf('feat-1')
-    assert.notEqual(newHead1, oldHead1)
-    const parents = git(fix.bareDir, ['rev-list', '--parents', '-n', '1', newHead1]).split(' ').slice(1)
-    assert.deepEqual(parents, [mainHead])
-
-    // PR 1 holds lock, was NOT merged, auto-merge was disarmed and never re-armed; PR 2 stays queued
-    assert.equal(res.scenario.prs?.[0]?.state, 'OPEN')
-    assert.ok(labelsOf(res.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(res.scenario, 1).includes(PREPARING))
-    assert.ok(labelsOf(res.scenario, 1).includes(READY))
-    assert.ok(!labelsOf(res.scenario, 2).includes(PROCESSING))
-    assert.deepEqual(res.scenario.mergeOps, [{ pr: 1, args: ['1', '--disable-auto'] }])
-
-    // Already up-to-date preparing PR also holds lock without merging even when require_checks=false
-    const upToDateRes = run(
-      'dequeue',
-      {
-        gitBareRepo: fix.bareDir,
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: newHead1,
-            labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          }),
-        ],
-      },
-      { MQ_REQUIRE_CHECKS: 'false' },
-    )
-    assertOk(upToDateRes, /already up to date with main\. Holding transaction lock without merging/)
-    assert.equal(upToDateRes.scenario.prs?.[0]?.state, 'OPEN')
-    assert.equal(upToDateRes.scenario.mergeOps, undefined)
-    assert.ok(labelsOf(upToDateRes.scenario, 1).includes(PROCESSING))
-  } finally {
-    fix.cleanup()
-  }
-})
-
-test('preparing: CI failures and synchronize keep transaction lock; main hotfix auto-rebases preparing PR without merging', () => {
-  const fix = createGitFixture()
-  try {
-    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'feat1.txt'), 'v1\n')
-    git(fix.workDir, ['add', 'feat1.txt'])
-    git(fix.workDir, ['commit', '-m', 'feat1', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
-    const oldHead = fix.headOf('feat-1')
-
-    // 1) check-completion with FAILING CI must NOT evict a preparing PR
-    const failCi = run('check-completion', {
-      prs: [
-        pr(1, {
-          headRefName: 'feat-1',
-          headRefOid: oldHead,
-          labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          rollupNodes: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'FAILURE' }],
-        }),
-      ],
-    })
-    assertOk(failCi, /Holding transaction lock without evaluating CI or merging/)
-    assert.ok(labelsOf(failCi.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(failCi.scenario, 1).includes(READY))
-    assert.ok(!labelsOf(failCi.scenario, 1).includes(ACTION_REQUIRED))
-    assert.equal(failCi.scenario.comments, undefined)
-    assert.equal(failCi.scenario.mergeOps, undefined)
-
-    // 2) cleanup synchronize on preparing PR must keep PROCESSING_LABEL
-    const syncRes = run(
-      'cleanup',
-      {
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: oldHead,
-            labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          }),
-        ],
-      },
-      { MQ_EVENT_PR_NUMBER: '1', MQ_EVENT_ACTION: 'synchronize' },
-    )
-    assertOk(syncRes, /Synchronize on preparing PR #1.*keeping transaction lock/)
-    assert.ok(labelsOf(syncRes.scenario, 1).includes(PROCESSING))
-
-    // 3) cleanup unlabeled when READY_LABEL is still present (e.g., preparing removed) must keep lock
-    const unlabeledNonReady = run(
-      'cleanup',
-      {
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: oldHead,
-            labels: [{ name: READY }, { name: PROCESSING }],
-          }),
-        ],
-      },
-      { MQ_EVENT_PR_NUMBER: '1', MQ_EVENT_ACTION: 'unlabeled' },
-    )
-    assertOk(unlabeledNonReady, /still carries "merge-queue: ready"/)
-    assert.ok(labelsOf(unlabeledNonReady.scenario, 1).includes(PROCESSING))
-
-    // 4) Hotfix pushed to main -> dequeue (push: [main]) auto-rebases preparing PR onto new main without merging
-    git(fix.workDir, ['checkout', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'other.txt'), 'hotfix-on-main\n')
-    git(fix.workDir, ['commit', '-am', 'hotfix', '--quiet'])
-    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
-    const newMain = fix.headOf('main')
-
-    const hotfixRebase = run('dequeue', {
-      gitBareRepo: fix.bareDir,
-      prs: [
-        pr(1, {
-          headRefName: 'feat-1',
-          headRefOid: oldHead,
-          labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          mergeStateStatus: 'CLEAN', // even if GitHub cache lags!
-        }),
-      ],
-    })
-    assertOk(hotfixRebase, /Rebased preparing PR #1 onto main.*Holding transaction lock/)
-    const rebasedHead = fix.headOf('feat-1')
-    assert.notEqual(rebasedHead, oldHead)
-    const parents = git(fix.bareDir, ['rev-list', '--parents', '-n', '1', rebasedHead]).split(' ').slice(1)
-    assert.deepEqual(parents, [newMain])
-    assert.equal(hotfixRebase.scenario.mergeOps, undefined)
-    assert.ok(labelsOf(hotfixRebase.scenario, 1).includes(PROCESSING))
-  } finally {
-    fix.cleanup()
-  }
-})
-
-test('preparing: rebase conflict keeps transaction lock (processing + ready + preparing), disarms auto-merge, posts deduplicated conflict comment with files, and does not dequeue PR #2', () => {
-  const fix = createGitFixture()
-  try {
-    // PR 1 edits base.txt line 1
-    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'base.txt'), 'L1-feat\nL2\nL3\nL4\nL5\nL6\nL7\n')
-    git(fix.workDir, ['commit', '-am', 'feat-1 edits L1', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
-    const oldHead1 = fix.headOf('feat-1')
-
-    // PR 2 branches from initial main on unrelated file
-    git(fix.workDir, ['checkout', '-b', 'feat-2', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'pr2.txt'), 'pr2\n')
-    git(fix.workDir, ['add', 'pr2.txt'])
-    git(fix.workDir, ['commit', '-m', 'pr2', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-2', '--quiet'])
-    const oldHead2 = fix.headOf('feat-2')
-
-    // main also edits base.txt line 1 -> conflict with PR 1, clean for PR 2
-    git(fix.workDir, ['checkout', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'base.txt'), 'L1-main\nL2\nL3\nL4\nL5\nL6\nL7\n')
-    git(fix.workDir, ['commit', '-am', 'main edits L1', '--quiet'])
-    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
-
-    const nowIso = new Date().toISOString()
-
-    // 1) First dequeue: PR 1 hits rebase conflict -> aborts, does NOT push, disarms --auto,
-    //    KEEPS processing + ready + preparing, NO action-required, posts conflict comment with files,
-    //    and does NOT dequeue PR 2!
-    const first = run(
-      'dequeue',
-      {
-        gitBareRepo: fix.bareDir,
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: oldHead1,
-            labels: [{ name: READY }, { name: PREPARING }],
-            autoMergeRequest: { enabledBy: 'human' },
-            committedDate: nowIso,
-            timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T00:00:00Z' }],
-          }),
-          pr(2, {
-            headRefName: 'feat-2',
-            headRefOid: oldHead2,
-            labels: [{ name: READY }, { name: PREPARING }],
-            timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T01:00:00Z' }],
-          }),
-        ],
-      },
-      { MQ_REQUIRE_CHECKS: 'false' },
-    )
-    assertOk(first, /Keeping transaction lock.*for in-place conflict resolution/)
-    assert.equal(fix.headOf('feat-1'), oldHead1)
-    assert.equal(first.scenario.prs?.[0]?.state, 'OPEN')
-    assert.ok(labelsOf(first.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(first.scenario, 1).includes(READY))
-    assert.ok(labelsOf(first.scenario, 1).includes(PREPARING))
-    assert.ok(!labelsOf(first.scenario, 1).includes(ACTION_REQUIRED))
-    assert.deepEqual(first.scenario.mergeOps, [{ pr: 1, args: ['1', '--disable-auto'] }])
-    assert.equal(first.scenario.comments?.length, 1)
-    assert.match(
-      first.scenario.comments?.[0]?.body || '',
-      new RegExp(`^<!-- merge-queue:conflict head=${oldHead1} -->`),
-    )
-    assert.match(first.scenario.comments?.[0]?.body || '', /- `base\.txt`/)
-    assert.ok(!labelsOf(first.scenario, 2).includes(PROCESSING))
-    assert.equal(fix.headOf('feat-2'), oldHead2)
-
-    // 2) Re-running dequeue at the same conflicting head MUST deduplicate comment, keep lock, and NOT dequeue PR 2
-    const second = run('dequeue', first.scenario)
-    assertOk(second, /Conflict comment already posted for PR #1.*skipping duplicate comment/)
-    assert.equal(second.scenario.comments?.length, 1)
-    assert.ok(labelsOf(second.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(second.scenario, 1).includes(READY))
-    assert.ok(labelsOf(second.scenario, 1).includes(PREPARING))
-    assert.ok(!labelsOf(second.scenario, 1).includes(ACTION_REQUIRED))
-    assert.ok(!labelsOf(second.scenario, 2).includes(PROCESSING))
-
-    // 3) Watchdog on truly conflicting DIRTY preparing PR within lease timeout runs git rebase,
-    //    deduplicates the conflict comment, keeps lock, and does NOT dequeue PR 2
-    const dirtyScenario: FakeScenario = {
-      ...second.scenario,
-      prs: second.scenario.prs?.map((item) =>
-        item.number === 1
-          ? {
-              ...item,
-              mergeable: 'CONFLICTING',
-              mergeStateStatus: 'DIRTY',
-              committedDate: nowIso,
-              timeline: [{ event: 'labeled', label: { name: PROCESSING }, created_at: nowIso }],
-            }
-          : item,
-      ),
-    }
-    const third = run('watchdog', dirtyScenario)
-    assertOk(third, /Conflict comment already posted for PR #1.*skipping duplicate comment/)
-    assert.match(third.stdout, /under the 90m transaction lease timeout/)
-    assert.equal(third.scenario.comments?.length, 1)
-    assert.ok(labelsOf(third.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(third.scenario, 1).includes(READY))
-    assert.ok(labelsOf(third.scenario, 1).includes(PREPARING))
-    assert.ok(!labelsOf(third.scenario, 1).includes(ACTION_REQUIRED))
-    assert.ok(!labelsOf(third.scenario, 2).includes(PROCESSING))
-  } finally {
-    fix.cleanup()
-  }
-})
-
-test('preparing: already-ancestor PR with stale GitHub CONFLICTING/DIRTY does not stamp false conflict marker or evict (returns waiting holding lock)', () => {
-  const fix = createGitFixture()
-  try {
-    // PR 1 is ALREADY rebased onto latest main (origin/main is an ancestor of feat-1)
-    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'feat1.txt'), 'resolved\n')
-    git(fix.workDir, ['add', 'feat1.txt'])
-    git(fix.workDir, ['commit', '-m', 'feat1 already on main', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
-    const head1 = fix.headOf('feat-1')
-
-    // PR 2 is queued behind PR 1
-    git(fix.workDir, ['checkout', '-b', 'feat-2', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'pr2.txt'), 'pr2\n')
-    git(fix.workDir, ['add', 'pr2.txt'])
-    git(fix.workDir, ['commit', '-m', 'pr2', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-2', '--quiet'])
-    const head2 = fix.headOf('feat-2')
-
-    const nowIso = new Date().toISOString()
-
-    // Case A: watchdog sees stale GitHub CONFLICTING/DIRTY on already-ancestor preparing PR
-    const watchdogStaleDirty = run('watchdog', {
-      gitBareRepo: fix.bareDir,
-      prs: [
-        pr(1, {
-          headRefName: 'feat-1',
-          headRefOid: head1,
-          labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          mergeable: 'CONFLICTING',
-          mergeStateStatus: 'DIRTY',
-          committedDate: nowIso,
-          timeline: [{ event: 'labeled', label: { name: PROCESSING }, created_at: nowIso }],
-        }),
-        pr(2, {
-          headRefName: 'feat-2',
-          headRefOid: head2,
-          labels: [{ name: READY }, { name: PREPARING }],
-        }),
-      ],
-    })
-    assertOk(watchdogStaleDirty, /treating GitHub mergeable=CONFLICTING\/mergeStateStatus=DIRTY as stale cache/)
-    assert.match(watchdogStaleDirty.stdout, /under the 90m transaction lease timeout/)
-    assert.equal(watchdogStaleDirty.scenario.comments, undefined)
-    assert.ok(labelsOf(watchdogStaleDirty.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(watchdogStaleDirty.scenario, 1).includes(READY))
-    assert.ok(labelsOf(watchdogStaleDirty.scenario, 1).includes(PREPARING))
-    assert.ok(!labelsOf(watchdogStaleDirty.scenario, 1).includes(ACTION_REQUIRED))
-    assert.ok(!labelsOf(watchdogStaleDirty.scenario, 2).includes(PROCESSING))
-
-    // Case B: check-completion sees stale GitHub CONFLICTING/DIRTY on already-ancestor preparing PR
-    const checkStaleDirty = run('check-completion', {
-      gitBareRepo: fix.bareDir,
-      prs: [
-        pr(1, {
-          headRefName: 'feat-1',
-          headRefOid: head1,
-          labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          mergeable: 'CONFLICTING',
-          mergeStateStatus: 'DIRTY',
-        }),
-        pr(2, {
-          headRefName: 'feat-2',
-          headRefOid: head2,
-          labels: [{ name: READY }, { name: PREPARING }],
-        }),
-      ],
-    })
-    assertOk(checkStaleDirty, /treating GitHub mergeable=CONFLICTING\/mergeStateStatus=DIRTY as stale cache/)
-    assert.equal(checkStaleDirty.scenario.comments, undefined)
-    assert.ok(labelsOf(checkStaleDirty.scenario, 1).includes(PROCESSING))
-    assert.ok(!labelsOf(checkStaleDirty.scenario, 1).includes(ACTION_REQUIRED))
-    assert.ok(!labelsOf(checkStaleDirty.scenario, 2).includes(PROCESSING))
-
-    // Case C: dequeue sees stale GitHub UNKNOWN->CONFLICTING / DIRTY on already-ancestor preparing PR
-    const dequeueStaleDirty = run('dequeue', {
-      gitBareRepo: fix.bareDir,
-      prs: [
-        pr(1, {
-          headRefName: 'feat-1',
-          headRefOid: head1,
-          labels: [{ name: READY }, { name: PREPARING }],
-          mergeable: 'UNKNOWN',
-          mergeableSequence: ['CONFLICTING'],
-          mergeStateStatus: 'DIRTY',
-          timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T00:00:00Z' }],
-        }),
-        pr(2, {
-          headRefName: 'feat-2',
-          headRefOid: head2,
-          labels: [{ name: READY }, { name: PREPARING }],
-          timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T01:00:00Z' }],
-        }),
-      ],
-    })
-    assertOk(dequeueStaleDirty, /already up to date with main.*stale cache|Holding transaction lock/)
-    assert.equal(dequeueStaleDirty.scenario.comments, undefined)
-    assert.ok(labelsOf(dequeueStaleDirty.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(dequeueStaleDirty.scenario, 1).includes(READY))
-    assert.ok(labelsOf(dequeueStaleDirty.scenario, 1).includes(PREPARING))
-    assert.ok(!labelsOf(dequeueStaleDirty.scenario, 1).includes(ACTION_REQUIRED))
-    assert.ok(!labelsOf(dequeueStaleDirty.scenario, 2).includes(PROCESSING))
-  } finally {
-    fix.cleanup()
-  }
-})
-
-test('preparing: in-lock force-push newHead + removing preparing merges PR #1 with zero second rebase and chains dequeue to PR #2', () => {
-  const fix = createGitFixture()
-  try {
-    // PR 1 edits base.txt line 1
-    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'base.txt'), 'L1-feat\nL2\nL3\nL4\nL5\nL6\nL7\n')
-    git(fix.workDir, ['commit', '-am', 'feat-1 edits L1', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
-    const oldHead1 = fix.headOf('feat-1')
-
-    // PR 2 branches from initial main on unrelated file (will require auto-rebase on dequeue)
-    git(fix.workDir, ['checkout', '-b', 'feat-2', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'pr2.txt'), 'pr2\n')
-    git(fix.workDir, ['add', 'pr2.txt'])
-    git(fix.workDir, ['commit', '-m', 'pr2', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-2', '--quiet'])
-    const oldHead2 = fix.headOf('feat-2')
-
-    // main also edits base.txt line 1 -> conflict with PR 1
-    git(fix.workDir, ['checkout', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'base.txt'), 'L1-main\nL2\nL3\nL4\nL5\nL6\nL7\n')
-    git(fix.workDir, ['commit', '-am', 'main edits L1', '--quiet'])
-    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
-    const mainHead = fix.headOf('main')
-
-    // 1) PR 1 acquires lock and hits conflict -> keeps lock with conflict comment on oldHead1
-    const conflicted = run('dequeue', {
-      gitBareRepo: fix.bareDir,
-      prs: [
-        pr(1, {
-          headRefName: 'feat-1',
-          headRefOid: oldHead1,
-          labels: [{ name: READY }, { name: PREPARING }],
-          timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T00:00:00Z' }],
-        }),
-        pr(2, {
-          headRefName: 'feat-2',
-          headRefOid: oldHead2,
-          labels: [{ name: READY }, { name: PREPARING }],
-          timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T01:00:00Z' }],
-        }),
-      ],
-    })
-    assertOk(conflicted, /Keeping transaction lock/)
-    assert.ok(labelsOf(conflicted.scenario, 1).includes(PROCESSING))
-    assert.ok(!labelsOf(conflicted.scenario, 2).includes(PROCESSING))
-
-    // 2) Author resolves conflict in-lock against main and force-pushes newHead1
-    git(fix.workDir, ['checkout', 'feat-1', '--quiet'])
-    git(fix.workDir, ['reset', '--hard', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'base.txt'), 'L1-main-and-feat\nL2\nL3\nL4\nL5\nL6\nL7\n')
-    git(fix.workDir, ['commit', '-am', 'feat-1 resolved on main', '--quiet'])
-    git(fix.workDir, ['push', '--force', 'origin', 'feat-1', '--quiet'])
-    const newHead1 = fix.headOf('feat-1')
-    assert.notEqual(newHead1, oldHead1)
-
-    // 3) synchronize keeps lock while preparing is present
-    const syncRes = run(
-      'cleanup',
-      {
-        gitBareRepo: fix.bareDir,
-        comments: conflicted.scenario.comments,
-        prs: conflicted.scenario.prs?.map((item) =>
-          item.number === 1 ? { ...item, headRefOid: newHead1 } : item,
-        ),
-      },
-      { MQ_EVENT_PR_NUMBER: '1', MQ_EVENT_ACTION: 'synchronize' },
-    )
-    assertOk(syncRes, /Synchronize on preparing PR #1.*keeping transaction lock/)
-    assert.ok(labelsOf(syncRes.scenario, 1).includes(PROCESSING))
-
-    // 4) Removing preparing commits PR 1 with ZERO second rebase and chains dequeue + auto-rebase to PR 2
-    const commitRes = run('dequeue', {
-      gitBareRepo: fix.bareDir,
-      comments: conflicted.scenario.comments,
-      enableMergeError: 'GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)',
-      prs: [
-        pr(1, {
-          headRefName: 'feat-1',
-          headRefOid: newHead1,
-          labels: [{ name: READY }, { name: PROCESSING }], // preparing removed -> commit!
-          rollupNodes: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' }],
-        }),
-        pr(2, {
-          headRefName: 'feat-2',
-          headRefOid: oldHead2,
-          labels: [{ name: READY }, { name: PREPARING }],
-        }),
-      ],
-    })
-    assertOk(commitRes, /PR #1 is already up to date with main \(skipping rebase\)/)
-    assert.equal(fix.headOf('feat-1'), newHead1) // ZERO second rebase!
-    assert.equal(commitRes.scenario.prs?.[0]?.state, 'MERGED')
-    assert.ok(
-      commitRes.scenario.mergeOps?.some(
-        (op) => op.pr === 1 && op.args.includes('--match-head-commit') && op.args.includes(newHead1),
-      ),
-    )
-    assert.ok(!labelsOf(commitRes.scenario, 1).includes(PROCESSING))
-
-    // PR 2 was immediately dequeued and auto-rebased onto main in preparing mode
-    assert.equal(commitRes.scenario.prs?.[1]?.state, 'OPEN')
-    assert.ok(labelsOf(commitRes.scenario, 2).includes(PROCESSING))
-    assert.ok(labelsOf(commitRes.scenario, 2).includes(READY))
-    assert.ok(labelsOf(commitRes.scenario, 2).includes(PREPARING))
-    const newHead2 = fix.headOf('feat-2')
-    assert.notEqual(newHead2, oldHead2)
-    assert.deepEqual(git(fix.bareDir, ['rev-list', '--parents', '-n', '1', newHead2]).split(' ').slice(1), [mainHead])
-  } finally {
-    fix.cleanup()
-  }
-})
-
-test('preparing: watchdog honors <!-- merge-queue:keepalive --> timestamp (active keeps lock; expired evicts stale-transaction and dequeues PR #2)', () => {
-  const fix = createGitFixture()
-  try {
-    git(fix.workDir, ['checkout', '-b', 'feat-2', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'pr2.txt'), 'pr2\n')
-    git(fix.workDir, ['add', 'pr2.txt'])
-    git(fix.workDir, ['commit', '-m', 'pr2', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-2', '--quiet'])
-    const head2 = fix.headOf('feat-2')
-
-    const nowIso = new Date().toISOString()
-    const oldIso = '2020-01-01T00:00:00Z'
-    const expiredKeepaliveIso = '2020-01-02T00:00:00Z'
-    const head1 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
-
-    // 1) Active keepalive comment (< STALE_AFTER_MINUTES) renews lease even when processing label and head commit are old
-    const activeKeepalive = run('watchdog', {
-      gitBareRepo: fix.bareDir,
-      prs: [
-        pr(1, {
-          headRefOid: head1,
-          labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          committedDate: oldIso,
-          timeline: [{ event: 'labeled', label: { name: PROCESSING }, created_at: oldIso }],
-          comments: [{ body: '<!-- merge-queue:keepalive -->\nExtending lease before multi-repo commit.', createdAt: nowIso }],
-        }),
-        pr(2, {
-          headRefName: 'feat-2',
-          headRefOid: head2,
-          labels: [{ name: READY }, { name: PREPARING }],
-        }),
-      ],
-    })
-    assertOk(activeKeepalive, /under the 90m transaction lease timeout/)
-    assert.ok(labelsOf(activeKeepalive.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(activeKeepalive.scenario, 1).includes(READY))
-    assert.ok(labelsOf(activeKeepalive.scenario, 1).includes(PREPARING))
-    assert.ok(!labelsOf(activeKeepalive.scenario, 1).includes(ACTION_REQUIRED))
-    assert.equal(activeKeepalive.scenario.comments, undefined)
-    assert.ok(!labelsOf(activeKeepalive.scenario, 2).includes(PROCESSING))
-
-    // 2) Expired keepalive (>= STALE_AFTER_MINUTES) + recent non-keepalive comment -> evicts stale-transaction and dequeues PR #2
-    const expiredKeepalive = run('watchdog', {
-      gitBareRepo: fix.bareDir,
-      prs: [
-        pr(1, {
-          headRefOid: head1,
-          labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          committedDate: oldIso,
-          timeline: [{ event: 'labeled', label: { name: PROCESSING }, created_at: oldIso }],
-          comments: [
-            { body: '<!-- merge-queue:keepalive -->', createdAt: expiredKeepaliveIso },
-            { body: 'unrelated human comment must not renew lease', createdAt: nowIso },
-          ],
-        }),
-        pr(2, {
-          headRefName: 'feat-2',
-          headRefOid: head2,
-          labels: [{ name: READY }, { name: PREPARING }],
-        }),
-      ],
-    })
-    assertOk(expiredKeepalive, /Transaction lease timed out/)
-    assert.ok(!labelsOf(expiredKeepalive.scenario, 1).includes(PROCESSING))
-    assert.ok(!labelsOf(expiredKeepalive.scenario, 1).includes(READY))
-    assert.ok(labelsOf(expiredKeepalive.scenario, 1).includes(ACTION_REQUIRED))
-    assert.match(
-      expiredKeepalive.scenario.comments?.[0]?.body || '',
-      new RegExp(`^<!-- merge-queue:evicted head=${head1} reason=stale-transaction -->`),
-    )
-    assert.ok(labelsOf(expiredKeepalive.scenario, 2).includes(PROCESSING))
-
-    // 3) Comment fetch failure degrades gracefully to processing_label / committedDate without crashing
-    const commentErrFallback = run('watchdog', {
-      prs: [
-        pr(1, {
-          headRefOid: head1,
-          labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          committedDate: nowIso,
-          timeline: [{ event: 'labeled', label: { name: PROCESSING }, created_at: oldIso }],
-          commentsError: '502 Bad Gateway',
-        }),
-      ],
-    })
-    assertOk(commentErrFallback, /Warning: could not read recent comments/)
-    assert.match(commentErrFallback.stdout, /under the 90m transaction lease timeout/)
-    assert.ok(labelsOf(commentErrFallback.scenario, 1).includes(PROCESSING))
-  } finally {
-    fix.cleanup()
-  }
-})
-
-test('preparing -> commit (preparing_label removed): enforces u0 guard on rebase, merges PR #1, and auto-dequeues/rebases PR #2', () => {
-  const fix = createGitFixture()
-  try {
-    // Part A: If main moved with u0 divergence before commit, commit path enforces u0 guard and evicts PR 1, advancing to PR 2!
-    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'other.txt'), 'other-shared\n')
-    git(fix.workDir, ['commit', '-am', 'shared', '--quiet'])
-    writeFileSync(join(fix.workDir, 'unique.txt'), 'unique\n')
-    git(fix.workDir, ['add', 'unique.txt'])
-    git(fix.workDir, ['commit', '-m', 'unique', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
-    const head1 = fix.headOf('feat-1')
-
-    // PR 2 branched from old main so dequeue must rebase it onto latest main
-    git(fix.workDir, ['checkout', '-b', 'feat-2', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'pr2.txt'), 'pr2\n')
-    git(fix.workDir, ['add', 'pr2.txt'])
-    git(fix.workDir, ['commit', '-m', 'pr2', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-2', '--quiet'])
-    const oldHead2 = fix.headOf('feat-2')
-
-    // main absorbs other-shared
-    git(fix.workDir, ['checkout', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'other.txt'), 'other-shared\n')
-    git(fix.workDir, ['commit', '-am', 'main absorbs shared', '--quiet'])
-    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
-    const mainHead = fix.headOf('main')
-
-    // PR 1 had preparing_label removed (now has READY + PROCESSING only) -> u0 guard fires!
-    const u0Evict = run('dequeue', {
-      gitBareRepo: fix.bareDir,
-      prs: [
-        pr(1, { headRefName: 'feat-1', headRefOid: head1, labels: [{ name: READY }, { name: PROCESSING }] }),
-        pr(2, {
-          headRefName: 'feat-2',
-          headRefOid: oldHead2,
-          labels: [{ name: READY }, { name: PREPARING }],
-        }),
-      ],
-    })
-    assertOk(u0Evict, /changed zero-context patch-id/)
-    assert.deepEqual(labelsOf(u0Evict.scenario, 1), [ACTION_REQUIRED])
-    // PR 2 (preparing) was immediately dequeued and auto-rebased onto main without merging!
-    assert.ok(labelsOf(u0Evict.scenario, 2).includes(PROCESSING))
-    assert.ok(labelsOf(u0Evict.scenario, 2).includes(PREPARING))
-    assert.equal(u0Evict.scenario.prs?.[1]?.state, 'OPEN')
-    const newHead2 = fix.headOf('feat-2')
-    assert.notEqual(newHead2, oldHead2)
-    assert.deepEqual(git(fix.bareDir, ['rev-list', '--parents', '-n', '1', newHead2]).split(' ').slice(1), [mainHead])
-
-    // Part B: Clean commit (up to date, preparing removed) merges PR 2 and immediately dequeues & rebases PR 3 (preparing)
-    git(fix.workDir, ['checkout', '-b', 'feat-3', `${mainHead}~1`, '--quiet'])
-    writeFileSync(join(fix.workDir, 'pr3.txt'), 'pr3\n')
-    git(fix.workDir, ['add', 'pr3.txt'])
-    git(fix.workDir, ['commit', '-m', 'pr3', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-3', '--quiet'])
-    const oldHead3 = fix.headOf('feat-3')
-
-    const commitRes = run('dequeue', {
-      gitBareRepo: fix.bareDir,
-      enableMergeError: 'GraphQL: Pull request is in clean status (enablePullRequestAutoMerge)',
-      prs: [
-        pr(2, {
-          headRefName: 'feat-2',
-          headRefOid: newHead2,
-          labels: [{ name: READY }, { name: PROCESSING }], // preparing removed -> COMMIT!
-          rollupNodes: [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' }],
-        }),
-        pr(3, {
-          headRefName: 'feat-3',
-          headRefOid: oldHead3,
-          labels: [{ name: READY }, { name: PREPARING }],
-        }),
-      ],
-    })
-    assertOk(commitRes, /Rebased preparing PR #3 onto main.*Holding transaction lock/)
-    assert.equal(commitRes.scenario.prs?.[0]?.state, 'MERGED')
-    assert.ok(!labelsOf(commitRes.scenario, 2).includes(PROCESSING))
-    assert.equal(commitRes.scenario.prs?.[1]?.state, 'OPEN')
-    assert.ok(labelsOf(commitRes.scenario, 3).includes(PROCESSING))
-    assert.ok(labelsOf(commitRes.scenario, 3).includes(PREPARING))
-    const newHead3 = fix.headOf('feat-3')
-    assert.notEqual(newHead3, oldHead3)
-    assert.deepEqual(git(fix.bareDir, ['rev-list', '--parents', '-n', '1', newHead3]).split(' ').slice(1), [mainHead])
-  } finally {
-    fix.cleanup()
-  }
-})
-
-test('preparing: rollback via ready-unlabeled, closed, and watchdog stale-transaction releases lock and dequeues PR #2', () => {
-  const fix = createGitFixture()
-  try {
-    git(fix.workDir, ['checkout', '-b', 'feat-2', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'pr2.txt'), 'pr2\n')
-    git(fix.workDir, ['add', 'pr2.txt'])
-    git(fix.workDir, ['commit', '-m', 'pr2', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-2', '--quiet'])
-    const oldHead2 = fix.headOf('feat-2')
-
-    // main advances so dequeuing PR 2 verifies auto-rebase on handoff
-    git(fix.workDir, ['checkout', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'other.txt'), 'advance-main\n')
-    git(fix.workDir, ['commit', '-am', 'advance main', '--quiet'])
-    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
-    const mainHead = fix.headOf('main')
-
-    // 1) Rollback via ready_label removed -> disarms auto-merge, removes processing, dequeues & rebases PR 2
-    const unreadyRollback = run(
-      'cleanup',
-      {
-        gitBareRepo: fix.bareDir,
-        prs: [
-          pr(1, {
-            labels: [{ name: PROCESSING }, { name: PREPARING }], // ready removed
-            autoMergeRequest: { enabledBy: 'queue' },
-          }),
-          pr(2, {
-            headRefName: 'feat-2',
-            headRefOid: oldHead2,
-            labels: [{ name: READY }, { name: PREPARING }],
-          }),
-        ],
-      },
-      { MQ_EVENT_PR_NUMBER: '1', MQ_EVENT_ACTION: 'unlabeled' },
-    )
-    assertOk(unreadyRollback, /Rebased preparing PR #2 onto main/)
-    assert.ok(!labelsOf(unreadyRollback.scenario, 1).includes(PROCESSING))
-    assert.ok(unreadyRollback.scenario.mergeOps?.some((op) => op.pr === 1 && op.args.includes('--disable-auto')))
-    assert.ok(labelsOf(unreadyRollback.scenario, 2).includes(PROCESSING))
-    assert.equal(unreadyRollback.scenario.prs?.[1]?.state, 'OPEN')
-    assert.deepEqual(
-      git(fix.bareDir, ['rev-list', '--parents', '-n', '1', fix.headOf('feat-2')]).split(' ').slice(1),
-      [mainHead],
-    )
-
-    // 2) Rollback via closed -> removes processing and dequeues PR 2
-    const closedRollback = run(
-      'cleanup',
-      {
-        gitBareRepo: fix.bareDir,
-        prs: [
-          pr(1, { state: 'CLOSED', labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }] }),
-          pr(2, {
-            headRefName: 'feat-2',
-            headRefOid: fix.headOf('feat-2'),
-            labels: [{ name: READY }, { name: PREPARING }],
-          }),
-        ],
-      },
-      { MQ_EVENT_PR_NUMBER: '1', MQ_EVENT_ACTION: 'closed' },
-    )
-    assertOk(closedRollback, /closed\/merged/)
-    assert.ok(!labelsOf(closedRollback.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(closedRollback.scenario, 2).includes(PROCESSING))
-
-    // 3) Watchdog active preparing PR (recent committedDate, old processing_label) -> NOT evicted!
-    const nowIso = new Date().toISOString()
-    const oldIso = '2020-01-01T00:00:00Z'
-    const activeWatchdog = run('watchdog', {
-      prs: [
-        pr(1, {
-          labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          committedDate: nowIso,
-          timeline: [{ event: 'labeled', label: { name: PROCESSING }, created_at: oldIso }],
-        }),
-      ],
-    })
-    assertOk(activeWatchdog, /under the 90m transaction lease timeout/)
-    assert.ok(labelsOf(activeWatchdog.scenario, 1).includes(PROCESSING))
-    assert.equal(activeWatchdog.scenario.comments, undefined)
-
-    // 4) Watchdog stale preparing PR (>= stale_after_minutes) -> evicts with reason=stale-transaction and dequeues PR 2!
-    const head1 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-    const staleWatchdog = run('watchdog', {
-      gitBareRepo: fix.bareDir,
-      prs: [
-        pr(1, {
-          headRefOid: head1,
-          labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          committedDate: oldIso,
-          timeline: [{ event: 'labeled', label: { name: PROCESSING }, created_at: oldIso }],
-          // Even if a check is pending, preparing timeout MUST evict (never soft-requeue)!
-          rollupNodes: [{ __typename: 'CheckRun', name: 'slow-ci', status: 'IN_PROGRESS', conclusion: null }],
-        }),
-        pr(2, {
-          headRefName: 'feat-2',
-          headRefOid: fix.headOf('feat-2'),
-          labels: [{ name: READY }, { name: PREPARING }],
-        }),
-      ],
-    })
-    assertOk(staleWatchdog, /Transaction lease timed out/)
-    assert.ok(!labelsOf(staleWatchdog.scenario, 1).includes(PROCESSING))
-    assert.ok(!labelsOf(staleWatchdog.scenario, 1).includes(READY))
-    assert.ok(labelsOf(staleWatchdog.scenario, 1).includes(ACTION_REQUIRED))
-    assert.match(
-      staleWatchdog.scenario.comments?.[0]?.body || '',
-      new RegExp(`^<!-- merge-queue:evicted head=${head1} reason=stale-transaction -->`),
-    )
-    assert.ok(labelsOf(staleWatchdog.scenario, 2).includes(PROCESSING))
-  } finally {
-    fix.cleanup()
-  }
-})
-
 test('plain PR without preparing_label auto-commits identically to existing behavior', () => {
   const fix = createGitFixture()
   try {
@@ -2400,236 +1596,6 @@ test('plain PR without preparing_label auto-commits identically to existing beha
     assertOk(res, /Rebased PR #1 onto main/)
     assert.ok(labelsOf(res.scenario, 1).includes(PROCESSING))
     assert.deepEqual(res.scenario.mergeOps, [{ pr: 1, args: ['1', '--auto', '--squash'] }])
-  } finally {
-    fix.cleanup()
-  }
-})
-
-// ---- express priority preemption (priority_label) & #192 TOCTOU u0 guard ----
-
-test('express sync preemption (require_checks=false): bug+ready merges in place without releasing preparing lock, and immediately rebases inFlight onto new main', () => {
-  const fix = createGitFixture()
-  try {
-    // PR 1 (preparing in-flight) edits feat1.txt from initial main
-    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'feat1.txt'), 'feat1-content\n')
-    git(fix.workDir, ['add', 'feat1.txt'])
-    git(fix.workDir, ['commit', '-m', 'feat1', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
-    const oldHead1 = fix.headOf('feat-1')
-
-    // PR 2 (express bug) edits bugfix.txt from initial main
-    git(fix.workDir, ['checkout', '-b', 'bug-2', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'bugfix.txt'), 'bug-fixed\n')
-    git(fix.workDir, ['add', 'bugfix.txt'])
-    git(fix.workDir, ['commit', '-m', 'fix critical bug', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'bug-2', '--quiet'])
-    const oldBugHead = fix.headOf('bug-2')
-
-    // Advance main on unrelated file so bug-2 MUST rebase + pass u0 verification before merging
-    git(fix.workDir, ['checkout', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'other.txt'), 'other-advance\n')
-    git(fix.workDir, ['commit', '-am', 'advance main', '--quiet'])
-    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
-    const mainBefore = fix.headOf('main')
-
-    const res = run(
-      'dequeue',
-      {
-        gitBareRepo: fix.bareDir,
-        advanceBaseOnMerge: true,
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: oldHead1,
-            labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          }),
-          pr(2, {
-            headRefName: 'bug-2',
-            headRefOid: oldBugHead,
-            labels: [{ name: READY }, { name: PRIORITY }],
-            rollupNodes: [],
-          }),
-        ],
-      },
-      { MQ_REQUIRE_CHECKS: 'false' },
-    )
-    assertOk(res, /Directly merged express PR #2/)
-    assert.match(res.stdout, /Rebased preparing PR #1 onto main.*Holding transaction lock/)
-
-    // Bug PR #2 rebased onto mainBefore, pushed, merged with --match-head-commit, and had ready/processing cleaned up
-    const newBugHead = fix.headOf('bug-2')
-    assert.notEqual(newBugHead, oldBugHead)
-    assert.deepEqual(git(fix.bareDir, ['rev-list', '--parents', '-n', '1', newBugHead]).split(' ').slice(1), [
-      mainBefore,
-    ])
-    assert.equal(res.scenario.prs?.[1]?.state, 'MERGED')
-    assert.ok(!labelsOf(res.scenario, 2).includes(READY))
-    assert.ok(!labelsOf(res.scenario, 2).includes(PROCESSING))
-    assert.deepEqual(res.scenario.mergeOps, [
-      { pr: 2, args: ['2', '--squash', '--delete-branch', '--match-head-commit', newBugHead] },
-    ])
-
-    // main advanced with bug-2's fix, and PR #1 was immediately rebased onto the NEW main containing bugfix.txt!
-    const mainAfter = fix.headOf('main')
-    assert.notEqual(mainAfter, mainBefore)
-    const newHead1 = fix.headOf('feat-1')
-    assert.notEqual(newHead1, oldHead1)
-    assert.deepEqual(git(fix.bareDir, ['rev-list', '--parents', '-n', '1', newHead1]).split(' ').slice(1), [mainAfter])
-    assert.equal(git(fix.bareDir, ['show', `${newHead1}:bugfix.txt`]), 'bug-fixed')
-
-    // PR #1 kept processing + ready + preparing the entire time (ZERO DELETE processing calls on PR #1!)
-    assert.equal(res.scenario.prs?.[0]?.state, 'OPEN')
-    assert.ok(labelsOf(res.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(res.scenario, 1).includes(READY))
-    assert.ok(labelsOf(res.scenario, 1).includes(PREPARING))
-    const deletedProcessingOnPr1 = res.calls.some(
-      (call) =>
-        call[0] === 'api' &&
-        call.includes('DELETE') &&
-        call.some((arg) => arg.includes(`/issues/1/labels/${encodeURIComponent(PROCESSING)}`)),
-    )
-    assert.equal(deletedProcessingOnPr1, false)
-
-    // Path 1 also applies under require_checks=true when express PR is ALREADY up-to-date and all checks are green!
-    git(fix.workDir, ['checkout', '-b', 'bug-3', 'main', '--quiet'])
-    git(fix.workDir, ['pull', '--ff-only', 'origin', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'bugfix3.txt'), 'bug3-fixed\n')
-    git(fix.workDir, ['add', 'bugfix3.txt'])
-    git(fix.workDir, ['commit', '-m', 'bug3', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'bug-3', '--quiet'])
-    const bug3Head = fix.headOf('bug-3')
-
-    const greenSyncRes = run(
-      'dequeue',
-      {
-        gitBareRepo: fix.bareDir,
-        advanceBaseOnMerge: true,
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: newHead1,
-            labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          }),
-          pr(3, {
-            headRefName: 'bug-3',
-            headRefOid: bug3Head,
-            labels: [{ name: READY }, { name: PRIORITY }],
-            rollupNodes: [{ __typename: 'CheckRun', name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }],
-          }),
-        ],
-      },
-      { MQ_REQUIRE_CHECKS: 'true' },
-    )
-    assertOk(greenSyncRes, /synchronously preempting preparing PR #1 without releasing its lock/)
-    assert.equal(greenSyncRes.scenario.prs?.[1]?.state, 'MERGED')
-    assert.ok(!labelsOf(greenSyncRes.scenario, 3).includes(READY))
-    assert.ok(labelsOf(greenSyncRes.scenario, 1).includes(PROCESSING))
-    const mainAfterBug3 = fix.headOf('main')
-    assert.deepEqual(git(fix.bareDir, ['rev-list', '--parents', '-n', '1', fix.headOf('feat-1')]).split(' ').slice(1), [
-      mainAfterBug3,
-    ])
-  } finally {
-    fix.cleanup()
-  }
-})
-
-test('express preemption: bug PR rebase conflict or u0 divergence evicts ONLY bug PR without disturbing preparing inFlight lock', () => {
-  const fix = createGitFixture()
-  try {
-    // PR 1 holds preparing lock on unrelated file
-    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'feat1.txt'), 'feat1\n')
-    git(fix.workDir, ['add', 'feat1.txt'])
-    git(fix.workDir, ['commit', '-m', 'feat1', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
-    const head1 = fix.headOf('feat-1')
-
-    // PR 2 (bug) conflicts with main on base.txt line 1
-    git(fix.workDir, ['checkout', '-b', 'bug-conflict', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'base.txt'), 'L1-bug\nL2\nL3\nL4\nL5\nL6\nL7\n')
-    git(fix.workDir, ['commit', '-am', 'bug edits L1', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'bug-conflict', '--quiet'])
-    const oldConflictHead = fix.headOf('bug-conflict')
-
-    // PR 3 (bug) changes other.txt + bug3.txt; main absorbs other.txt -> u0 diverges on rebase
-    git(fix.workDir, ['checkout', '-b', 'bug-u0', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'other.txt'), 'other-shared\n')
-    git(fix.workDir, ['commit', '-am', 'shared change', '--quiet'])
-    writeFileSync(join(fix.workDir, 'bug3.txt'), 'bug3-unique\n')
-    git(fix.workDir, ['add', 'bug3.txt'])
-    git(fix.workDir, ['commit', '-m', 'bug3 unique', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'bug-u0', '--quiet'])
-    const oldU0Head = fix.headOf('bug-u0')
-
-    // main edits base.txt L1 AND absorbs other-shared
-    git(fix.workDir, ['checkout', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'base.txt'), 'L1-main\nL2\nL3\nL4\nL5\nL6\nL7\n')
-    writeFileSync(join(fix.workDir, 'other.txt'), 'other-shared\n')
-    git(fix.workDir, ['commit', '-am', 'main conflict + shared', '--quiet'])
-    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
-    const mainHead = fix.headOf('main')
-
-    // Run dequeue under require_checks=false: BOTH bug PRs evicted (conflict + patch_changed),
-    // neither pushed, PR #1 keeps lock and rebases onto main cleanly!
-    const res = run(
-      'dequeue',
-      {
-        gitBareRepo: fix.bareDir,
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: head1,
-            labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          }),
-          pr(2, {
-            headRefName: 'bug-conflict',
-            headRefOid: oldConflictHead,
-            labels: [{ name: READY }, { name: PRIORITY }],
-            timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T01:00:00Z' }],
-          }),
-          pr(3, {
-            headRefName: 'bug-u0',
-            headRefOid: oldU0Head,
-            labels: [{ name: READY }, { name: PRIORITY }],
-            timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T02:00:00Z' }],
-          }),
-        ],
-      },
-      { MQ_REQUIRE_CHECKS: 'false', MQ_VERIFY_PATCH_ID: 'true' },
-    )
-    assertOk(res, /Evicting PR #2 \(conflict\)/)
-    assert.match(res.stdout, /Evicting PR #3 \(patch_changed\)/)
-    assert.equal(fix.headOf('bug-conflict'), oldConflictHead)
-    assert.equal(fix.headOf('bug-u0'), oldU0Head)
-    assert.deepEqual(labelsOf(res.scenario, 2), [PRIORITY, ACTION_REQUIRED])
-    assert.deepEqual(labelsOf(res.scenario, 3), [PRIORITY, ACTION_REQUIRED])
-    assert.match(
-      res.scenario.comments?.find((c) => c.pr === 2)?.body || '',
-      new RegExp(`^<!-- merge-queue:evicted head=${oldConflictHead} reason=conflict -->`),
-    )
-    assert.match(
-      res.scenario.comments?.find((c) => c.pr === 3)?.body || '',
-      new RegExp(`^<!-- merge-queue:evicted head=${oldU0Head} reason=patch_changed -->`),
-    )
-
-    // PR #1 was NEVER evicted or stripped of processing, and was rebased cleanly onto mainHead
-    assert.equal(res.scenario.prs?.[0]?.state, 'OPEN')
-    assert.ok(labelsOf(res.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(res.scenario, 1).includes(READY))
-    assert.ok(labelsOf(res.scenario, 1).includes(PREPARING))
-    assert.ok(!labelsOf(res.scenario, 1).includes(ACTION_REQUIRED))
-    assert.equal(res.scenario.comments?.some((c) => c.pr === 1), false)
-    assert.deepEqual(git(fix.bareDir, ['rev-list', '--parents', '-n', '1', fix.headOf('feat-1')]).split(' ').slice(1), [
-      mainHead,
-    ])
-    const deletedProcessingOnPr1 = res.calls.some(
-      (call) =>
-        call[0] === 'api' &&
-        call.includes('DELETE') &&
-        call.some((arg) => arg.includes(`/issues/1/labels/${encodeURIComponent(PROCESSING)}`)),
-    )
-    assert.equal(deletedProcessingOnPr1, false)
   } finally {
     fix.cleanup()
   }
@@ -2684,7 +1650,7 @@ test('priority ordering: multiple bug PRs merge before normal ready PRs strictly
       },
       { MQ_REQUIRE_CHECKS: 'false' },
     )
-    assertOk(res, /FIFO queue order: #3, #2, #1/)
+    assertOk(res, /Landing order: #3, #2, #1/)
     assert.deepEqual(
       res.scenario.mergeOps?.map((op) => op.pr),
       [3, 2, 1],
@@ -2702,330 +1668,223 @@ test('priority ordering: multiple bug PRs merge before normal ready PRs strictly
   }
 })
 
-test('express async preemption (require_checks=true): yields preparing lock to bug PR and restores Tier-1 holder ahead of earlier Tier-2 PR', () => {
+// ---- admission of coordinated PRs ----
+
+const COORDINATED = 'ghc'
+const ADMISSION_REF = 'refs/merge-queue/admission/main'
+
+function commitBranch(fix: GitFixture, branch: string, files: Record<string, string>): void {
+  const exists = git(fix.workDir, ['branch', '--list', branch]) !== ''
+  git(fix.workDir, exists ? ['checkout', branch, '--quiet'] : ['checkout', '-b', branch, 'main', '--quiet'])
+  for (const [file, content] of Object.entries(files)) writeFileSync(join(fix.workDir, file), content)
+  git(fix.workDir, ['add', '.'])
+  git(fix.workDir, ['commit', '-m', `${branch} edits`, '--quiet'])
+  git(fix.workDir, ['push', '--force', 'origin', branch, '--quiet'])
+}
+
+function enterQueue(
+  fix: GitFixture,
+  root: number,
+  entry: { enteredAt: string; phase: string; bug?: boolean },
+  updatedAt = new Date().toISOString(),
+): void {
+  const message = `tally queue\n\n${JSON.stringify({ pr: root, bug: false, ...entry })}\n`
+  const commit = execFileSync('git', ['-C', fix.workDir, 'commit-tree', 'main^{tree}', '-m', message], {
+    encoding: 'utf-8',
+    env: { ...process.env, GIT_COMMITTER_DATE: updatedAt },
+  }).trim()
+  git(fix.workDir, ['push', '--force', '--quiet', 'origin', `${commit}:refs/tally/queue/mouriya-devops/example/${root}`])
+}
+
+interface PublishedGrant {
+  head: string
+  state: string
+  waitingFor: number[]
+  express: boolean
+  base: string
+}
+
+function grantsOf(fix: GitFixture): Record<string, PublishedGrant> {
+  const message = git(fix.bareDir, ['log', '-1', '--format=%B', ADMISSION_REF])
+  return (JSON.parse(message.slice(message.indexOf('{'))) as { prs: Record<string, PublishedGrant> }).prs
+}
+
+const verifying = (number: number, labels: readonly string[] = []): FakePr =>
+  pr(number, { labels: [READY, PREPARING, COORDINATED, ...labels].map((name) => ({ name })) })
+const committed = (number: number): FakePr => pr(number, { labels: [READY, COORDINATED].map((name) => ({ name })) })
+
+const day = (n: number): string => `2026-01-0${n}T00:00:00Z`
+const L3 = (text: string): string => `L1\nL2\n${text}\nL4\nL5\nL6\nL7\n`
+
+test('admission: independent PRs verify together, a conflicting one waits, and a new commit is compared again', () => {
   const fix = createGitFixture()
   try {
-    // PR 1 (preparing holder), PR 2 (express bug), PR 3 (normal Tier-2 with EARLIER readySince)
-    for (const [branch, file] of [
-      ['feat-1', 'feat1.txt'],
-      ['bug-2', 'bug2.txt'],
-      ['feat-3', 'feat3.txt'],
-    ] as const) {
-      git(fix.workDir, ['checkout', '-b', branch, 'main', '--quiet'])
-      writeFileSync(join(fix.workDir, file), `${branch}\n`)
-      git(fix.workDir, ['add', file])
-      git(fix.workDir, ['commit', '-m', branch, '--quiet'])
-      git(fix.workDir, ['push', '-u', 'origin', branch, '--quiet'])
-    }
-    const oldHead1 = fix.headOf('feat-1')
-    const oldBugHead = fix.headOf('bug-2')
-    const head3 = fix.headOf('feat-3')
+    commitBranch(fix, 'feat-1', { 'base.txt': L3('one') })
+    commitBranch(fix, 'feat-2', { 'two.txt': 'two\n' })
+    commitBranch(fix, 'feat-3', { 'base.txt': L3('three') })
+    for (const n of [1, 2, 3]) enterQueue(fix, n, { enteredAt: day(n), phase: 'verifying' })
+    const prs = [verifying(1), verifying(2), verifying(3)]
 
-    // Advance main so bug-2 MUST rebase and wait for async checks
-    git(fix.workDir, ['checkout', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'other.txt'), 'advance-1\n')
-    git(fix.workDir, ['commit', '-am', 'advance main', '--quiet'])
-    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
-    const mainBeforeBug = fix.headOf('main')
-
-    // Pass 1: dequeue yields PR #1's processing label (keeping preparing + ready),
-    // rebases bug-2 onto main, claims processing on bug-2, and arms auto-merge!
-    const yieldRes = run(
-      'dequeue',
-      {
-        gitBareRepo: fix.bareDir,
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: oldHead1,
-            labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-            autoMergeRequest: { enabledBy: 'human' },
-            timeline: [
-              { event: 'labeled', label: { name: READY }, created_at: '2026-01-01T02:00:00Z' },
-              { event: 'labeled', label: { name: PROCESSING }, created_at: '2026-01-01T02:05:00Z' },
-            ],
-          }),
-          pr(2, {
-            headRefName: 'bug-2',
-            headRefOid: oldBugHead,
-            labels: [{ name: READY }, { name: PRIORITY }],
-            timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T03:00:00Z' }],
-          }),
-          pr(3, {
-            headRefName: 'feat-3',
-            headRefOid: head3,
-            labels: [{ name: READY }],
-            // EARLIER readySince than PR #1 -> MUST NOT jump ahead of Tier-1 PR #1!
-            timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T01:00:00Z' }],
-          }),
-        ],
-      },
-      { MQ_REQUIRE_CHECKS: 'true' },
-    )
-    assertOk(yieldRes, /Yielding preparing PR #1 for async checks/)
-    assert.ok(!labelsOf(yieldRes.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(yieldRes.scenario, 1).includes(PREPARING))
-    assert.ok(labelsOf(yieldRes.scenario, 1).includes(READY))
-    assert.ok(labelsOf(yieldRes.scenario, 2).includes(PROCESSING))
-    assert.ok(!labelsOf(yieldRes.scenario, 3).includes(PROCESSING))
-    const rebasedBugHead = fix.headOf('bug-2')
-    assert.notEqual(rebasedBugHead, oldBugHead)
-    assert.deepEqual(git(fix.bareDir, ['rev-list', '--parents', '-n', '1', rebasedBugHead]).split(' ').slice(1), [
-      mainBeforeBug,
-    ])
-    assert.deepEqual(yieldRes.scenario.mergeOps, [
-      { pr: 1, args: ['1', '--disable-auto'] },
-      { pr: 2, args: ['2', '--auto', '--squash'] },
-    ])
-
-    // Simulate bug-2 passing CI and merging into main
-    git(fix.workDir, ['fetch', 'origin', 'bug-2', '--quiet'])
-    git(fix.workDir, ['checkout', 'main', '--quiet'])
-    git(fix.workDir, ['merge', '--ff-only', 'FETCH_HEAD', '--quiet'])
-    git(fix.workDir, ['push', 'origin', 'main', '--quiet'])
-    const mainAfterBug = fix.headOf('main')
-    assert.notEqual(mainAfterBug, mainBeforeBug)
-
-    // Pass 2: cleanup on bug-2 closed/merged -> dequeue MUST restore Tier-1 PR #1 ahead of earlier Tier-2 PR #3,
-    // and automatically rebase PR #1 onto mainAfterBug!
-    const mergedScenario: FakeScenario = {
-      ...yieldRes.scenario,
-      mergeOps: [],
-      prs: yieldRes.scenario.prs?.map((item) => (item.number === 2 ? { ...item, state: 'MERGED' } : item)),
-    }
-    const restoreRes = run(
-      'cleanup',
-      mergedScenario,
-      { MQ_EVENT_PR_NUMBER: '2', MQ_EVENT_ACTION: 'closed', MQ_REQUIRE_CHECKS: 'true' },
-    )
-    assertOk(restoreRes, /FIFO queue order: #1, #3/)
-    assert.match(restoreRes.stdout, /Rebased preparing PR #1 onto main.*Holding transaction lock/)
-    assert.ok(!labelsOf(restoreRes.scenario, 2).includes(PROCESSING))
-    assert.ok(labelsOf(restoreRes.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(restoreRes.scenario, 1).includes(PREPARING))
-    assert.ok(!labelsOf(restoreRes.scenario, 3).includes(PROCESSING))
-    const restoredHead1 = fix.headOf('feat-1')
-    assert.notEqual(restoredHead1, oldHead1)
-    assert.deepEqual(git(fix.bareDir, ['rev-list', '--parents', '-n', '1', restoredHead1]).split(' ').slice(1), [
-      mainAfterBug,
-    ])
-
-    // Verify a preparing PR whose PROCESSING timeline is OLDER than its latest READY (e.g., evicted & re-queued)
-    // is Tier 2 (NOT Tier 1) and does NOT jump ahead of an earlier Tier-2 PR!
-    const reEvictedRes = run('dequeue', {
-      gitBareRepo: fix.bareDir,
-      prs: [
-        pr(1, {
-          headRefName: 'feat-1',
-          headRefOid: restoredHead1,
-          labels: [{ name: READY }, { name: PREPARING }],
-          timeline: [
-            { event: 'labeled', label: { name: PROCESSING }, created_at: '2026-01-01T00:30:00Z' },
-            { event: 'labeled', label: { name: READY }, created_at: '2026-01-01T05:00:00Z' },
-          ],
-        }),
-        pr(3, {
-          headRefName: 'feat-3',
-          headRefOid: head3,
-          labels: [{ name: READY }],
-          timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T01:00:00Z' }],
-        }),
+    const first = run('dequeue', { gitBareRepo: fix.bareDir, prs }, { MQ_REQUIRE_CHECKS: 'false' })
+    assertOk(first, /PR #3: waiting for #1/)
+    assert.equal(first.scenario.mergeOps, undefined)
+    assert.deepEqual(
+      Object.entries(grantsOf(fix)).map(([n, g]) => [n, g.state, g.waitingFor, g.head === fix.headOf(`feat-${n}`)]),
+      [
+        ['1', 'admitted', [], true],
+        ['2', 'admitted', [], true],
+        ['3', 'waiting', [1], true],
       ],
-    })
-    assertOk(reEvictedRes, /FIFO queue order: #3, #1/)
-    assert.ok(labelsOf(reEvictedRes.scenario, 3).includes(PROCESSING))
-    assert.ok(!labelsOf(reEvictedRes.scenario, 1).includes(PROCESSING))
+    )
+
+    commitBranch(fix, 'feat-2', { 'base.txt': L3('two') })
+    assertOk(run('dequeue', { gitBareRepo: fix.bareDir, prs }, { MQ_REQUIRE_CHECKS: 'false' }))
+    assert.deepEqual(grantsOf(fix)['2']?.waitingFor, [1])
+    assert.deepEqual(grantsOf(fix)['3']?.waitingFor, [1, 2])
   } finally {
     fix.cleanup()
   }
 })
 
-test('preparing PR carrying bug label does not self-preempt or jump as Tier 0; empty priority_label disables preemption', () => {
+test('admission: a committed PR lands past an earlier one it does not conflict with, and leaves its branch alone', () => {
   const fix = createGitFixture()
   try {
-    for (const [branch, file] of [
-      ['feat-1', 'f1.txt'],
-      ['feat-2', 'f2.txt'],
-    ] as const) {
-      git(fix.workDir, ['checkout', '-b', branch, 'main', '--quiet'])
-      writeFileSync(join(fix.workDir, file), `${branch}\n`)
-      git(fix.workDir, ['add', file])
-      git(fix.workDir, ['commit', '-m', branch, '--quiet'])
-      git(fix.workDir, ['push', '-u', 'origin', branch, '--quiet'])
-    }
+    commitBranch(fix, 'feat-1', { 'one.txt': 'one\n' })
+    commitBranch(fix, 'feat-2', { 'two.txt': 'two\n' })
+    commitBranch(fix, 'feat-3', { 'one.txt': 'three\n' })
+    enterQueue(fix, 1, { enteredAt: day(1), phase: 'verifying' })
+    enterQueue(fix, 2, { enteredAt: day(2), phase: 'committed' })
+    enterQueue(fix, 3, { enteredAt: day(3), phase: 'committed' })
     const head1 = fix.headOf('feat-1')
-    const head2 = fix.headOf('feat-2')
-
-    // Part A: In-flight PR #1 carries preparing + bug -> MUST NOT self-preempt or merge even with require_checks=false
-    const selfRes = run(
-      'dequeue',
-      {
-        gitBareRepo: fix.bareDir,
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: head1,
-            labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }, { name: PRIORITY }],
-          }),
-        ],
-      },
-      { MQ_REQUIRE_CHECKS: 'false' },
-    )
-    assertOk(selfRes, /Holding transaction lock without merging/)
-    assert.equal(selfRes.scenario.prs?.[0]?.state, 'OPEN')
-    assert.equal(selfRes.scenario.mergeOps, undefined)
-    assert.ok(labelsOf(selfRes.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(selfRes.scenario, 1).includes(PREPARING))
-
-    // Part B: Idle queue -> PR #1 (ready + preparing + bug, later) does NOT jump ahead of PR #2 (ready, earlier)
-    const idleRes = run('dequeue', {
-      gitBareRepo: fix.bareDir,
-      prs: [
-        pr(1, {
-          headRefName: 'feat-1',
-          headRefOid: head1,
-          labels: [{ name: READY }, { name: PREPARING }, { name: PRIORITY }],
-          timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T02:00:00Z' }],
-        }),
-        pr(2, {
-          headRefName: 'feat-2',
-          headRefOid: head2,
-          labels: [{ name: READY }],
-          timeline: [{ event: 'labeled', label: { name: READY }, created_at: '2026-01-01T01:00:00Z' }],
-        }),
-      ],
-    })
-    assertOk(idleRes, /FIFO queue order: #2, #1/)
-    assert.ok(labelsOf(idleRes.scenario, 2).includes(PROCESSING))
-    assert.ok(!labelsOf(idleRes.scenario, 1).includes(PROCESSING))
-
-    // Part C: MQ_PRIORITY_LABEL='' disables express preemption completely
-    const disabledRes = run(
-      'dequeue',
-      {
-        gitBareRepo: fix.bareDir,
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: head1,
-            labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          }),
-          pr(2, {
-            headRefName: 'feat-2',
-            headRefOid: head2,
-            labels: [{ name: READY }, { name: PRIORITY }],
-          }),
-        ],
-      },
-      { MQ_REQUIRE_CHECKS: 'false', MQ_PRIORITY_LABEL: '' },
-    )
-    assertOk(disabledRes, /Holding transaction lock without merging/)
-    assert.equal(disabledRes.scenario.prs?.[1]?.state, 'OPEN')
-    assert.equal(disabledRes.scenario.mergeOps, undefined)
-    assert.ok(labelsOf(disabledRes.scenario, 1).includes(PROCESSING))
-  } finally {
-    fix.cleanup()
-  }
-})
-
-test('#192 TOCTOU regression: preparing + verify_patch_id=true refuses git push on u0 change, keeps oldHead & lock, posts conflict marker, and prevents blind merge if preparing is concurrently removed', () => {
-  const fix = createGitFixture()
-  try {
-    // PR 1 (preparing) changes other.txt + unique.txt
-    git(fix.workDir, ['checkout', '-b', 'feat-1', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'other.txt'), 'other-shared\n')
-    git(fix.workDir, ['commit', '-am', 'shared change', '--quiet'])
-    writeFileSync(join(fix.workDir, 'unique.txt'), 'unique\n')
-    git(fix.workDir, ['add', 'unique.txt'])
-    git(fix.workDir, ['commit', '-m', 'unique change', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'feat-1', '--quiet'])
-    const oldHead1 = fix.headOf('feat-1')
-
-    // Express bug PR #2 lands the same change to other.txt -> triggers sync preemption + inFlight rebase whose u0 changes!
-    git(fix.workDir, ['checkout', '-b', 'bug-2', 'main', '--quiet'])
-    writeFileSync(join(fix.workDir, 'other.txt'), 'other-shared\n')
-    git(fix.workDir, ['commit', '-am', 'bug lands shared change', '--quiet'])
-    git(fix.workDir, ['push', '-u', 'origin', 'bug-2', '--quiet'])
-    const bugHead = fix.headOf('bug-2')
 
     const res = run(
       'dequeue',
-      {
-        gitBareRepo: fix.bareDir,
-        advanceBaseOnMerge: true,
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: oldHead1,
-            labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          }),
-          pr(2, {
-            headRefName: 'bug-2',
-            headRefOid: bugHead,
-            labels: [{ name: READY }, { name: PRIORITY }],
-            rollupNodes: [],
-          }),
-        ],
-      },
-      { MQ_REQUIRE_CHECKS: 'false', MQ_VERIFY_PATCH_ID: 'true' },
+      { gitBareRepo: fix.bareDir, advanceBaseOnMerge: true, prs: [verifying(1), committed(2), committed(3)] },
+      { MQ_REQUIRE_CHECKS: 'false' },
     )
-    assertOk(res, /Directly merged express PR #2/)
-    assert.match(res.stdout, /Refusing to push preparing PR #1.*changed zero-context patch-id/)
+    assertOk(res, /Skipping PR #3 .* conflicts with #1/)
+    assert.deepEqual(res.scenario.mergeOps?.map((op) => op.pr), [2])
+    assert.equal(fix.headOf('feat-1'), head1)
+    assert.equal(grantsOf(fix)['1']?.state, 'admitted')
+    assert.equal(grantsOf(fix)['1']?.base, 'clean')
+  } finally {
+    fix.cleanup()
+  }
+})
 
-    // CRITICAL (#192): PR #1 MUST NOT have been force-pushed! Remote head stays at oldHead1 (still behind new main)
-    assert.equal(fix.headOf('feat-1'), oldHead1)
-    assert.equal(res.scenario.prs?.[0]?.state, 'OPEN')
-    assert.ok(labelsOf(res.scenario, 1).includes(PROCESSING))
-    assert.ok(labelsOf(res.scenario, 1).includes(READY))
-    assert.ok(labelsOf(res.scenario, 1).includes(PREPARING))
-    assert.ok(!labelsOf(res.scenario, 1).includes(ACTION_REQUIRED))
-    const conflictComment = res.scenario.comments?.find((c) => c.pr === 1)?.body || ''
-    assert.match(conflictComment, new RegExp(`^<!-- merge-queue:conflict head=${oldHead1} -->`))
-    assert.match(conflictComment, /patch-id \(u0\): `[0-9a-f]{40}` -> `[0-9a-f]{40}`/)
-    assert.match(conflictComment, /replay\/re-publish evidence/i)
-
-    // Re-running dequeue while still preparing deduplicates the conflict comment and STILL refuses push
-    const second = run('dequeue', res.scenario, { MQ_REQUIRE_CHECKS: 'false', MQ_VERIFY_PATCH_ID: 'true' })
-    assertOk(second, /Conflict comment already posted for PR #1.*skipping duplicate comment/)
-    assert.equal(fix.headOf('feat-1'), oldHead1)
-    assert.equal(second.scenario.comments?.filter((c) => c.pr === 1).length, 1)
-
-    // TOCTOU race check: if tally concurrently removes preparing_label right after,
-    // next dequeue sees oldHead1 is STILL behind main, re-checks u0, and safely EVICTS (patch_changed) instead of blind-merging!
-    const concurrentUnlabelScenario: FakeScenario = {
-      ...second.scenario,
-      mergeOps: [],
-      prs: second.scenario.prs?.map((item) =>
-        item.number === 1 ? { ...item, labels: [{ name: READY }, { name: PROCESSING }] } : item,
-      ),
+test('admission: a PR still being verified never lands, even when its labels say it is ready', () => {
+  const fix = createGitFixture()
+  try {
+    commitBranch(fix, 'feat-1', { 'one.txt': 'one\n' })
+    enterQueue(fix, 1, { enteredAt: day(1), phase: 'verifying' })
+    const landing = pr(1, { labels: [READY, PROCESSING, COORDINATED].map((name) => ({ name })) })
+    for (const command of ['dequeue', 'watchdog', 'check-completion']) {
+      const res = run(command, { gitBareRepo: fix.bareDir, prs: [landing] }, { MQ_REQUIRE_CHECKS: 'false' })
+      assertOk(res, /PR #1 may not land now; releasing the landing slot/)
+      assert.equal(res.scenario.mergeOps, undefined)
+      assert.ok(!labelsOf(res.scenario, 1).includes(PROCESSING))
     }
-    const afterRace = run('dequeue', concurrentUnlabelScenario, {
-      MQ_REQUIRE_CHECKS: 'false',
-      MQ_VERIFY_PATCH_ID: 'true',
-    })
-    assertOk(afterRace, /Evicting PR #1 \(patch_changed\)/)
-    assert.equal(fix.headOf('feat-1'), oldHead1)
-    assert.equal(afterRace.scenario.prs?.[0]?.state, 'OPEN')
-    assert.deepEqual(afterRace.scenario.mergeOps, [{ pr: 1, args: ['1', '--disable-auto'] }])
-    assert.deepEqual(labelsOf(afterRace.scenario, 1), [ACTION_REQUIRED])
+  } finally {
+    fix.cleanup()
+  }
+})
 
-    // When verify_patch_id=false, preparing PR with u0 divergence IS allowed to push
-    const verifyOff = run(
-      'dequeue',
-      {
-        gitBareRepo: fix.bareDir,
-        prs: [
-          pr(1, {
-            headRefName: 'feat-1',
-            headRefOid: oldHead1,
-            labels: [{ name: READY }, { name: PROCESSING }, { name: PREPARING }],
-          }),
-        ],
-      },
-      { MQ_REQUIRE_CHECKS: 'false', MQ_VERIFY_PATCH_ID: 'false' },
+test('admission: an open bug PR holds back only conflicting PRs before it is ready; the old label on a coordinated PR gives no priority', () => {
+  const fix = createGitFixture()
+  try {
+    commitBranch(fix, 'feat-1', { 'base.txt': L3('one') })
+    commitBranch(fix, 'feat-2', { 'two.txt': 'two\n' })
+    commitBranch(fix, 'feat-3', { 'base.txt': L3('bug') })
+    commitBranch(fix, 'feat-4', { 'two.txt': 'old bug label\n' })
+    enterQueue(fix, 1, { enteredAt: day(1), phase: 'verifying' })
+    enterQueue(fix, 2, { enteredAt: day(2), phase: 'verifying' })
+    enterQueue(fix, 4, { enteredAt: day(4), phase: 'verifying' })
+    const hotfix = pr(3, { labels: [{ name: PRIORITY }] })
+
+    assertOk(
+      run(
+        'dequeue',
+        { gitBareRepo: fix.bareDir, prs: [verifying(1), verifying(2), hotfix, verifying(4, [PRIORITY])] },
+        { MQ_REQUIRE_CHECKS: 'false' },
+      ),
     )
-    assertOk(verifyOff, /Rebased preparing PR #1 onto main.*Holding transaction lock/)
-    assert.notEqual(fix.headOf('feat-1'), oldHead1)
+    const grants = grantsOf(fix)
+    assert.deepEqual(grants['1']?.waitingFor, [3])
+    assert.deepEqual(grants['2']?.waitingFor, [])
+    assert.deepEqual(grants['4']?.waitingFor, [2])
+    assert.equal(grants['3']?.express, true)
+    assert.equal(grants['4']?.express, false)
+  } finally {
+    fix.cleanup()
+  }
+})
+
+test('admission: a PR that is already landing gives way to a conflicting bug PR and disarms auto-merge first', () => {
+  const fix = createGitFixture()
+  try {
+    commitBranch(fix, 'feat-1', { 'base.txt': L3('one') })
+    commitBranch(fix, 'feat-2', { 'base.txt': L3('bug') })
+    const landing = pr(1, {
+      labels: [READY, PROCESSING].map((name) => ({ name })),
+      autoMergeRequest: { enabledBy: 'queue' },
+    })
+    const res = run('watchdog', { gitBareRepo: fix.bareDir, prs: [landing, pr(2, { labels: [{ name: PRIORITY }] })] })
+    assertOk(res, /Skipping PR #1 .* conflicts with #2/)
+    assert.deepEqual(res.scenario.mergeOps, [{ pr: 1, args: ['1', '--disable-auto'] }])
+    assert.ok(!labelsOf(res.scenario, 1).includes(PROCESSING))
+  } finally {
+    fix.cleanup()
+  }
+})
+
+test('admission: a PR is rebased when its turn comes, not while it verifies, and reports a conflict with main instead of pushing', () => {
+  const fix = createGitFixture()
+  try {
+    commitBranch(fix, 'feat-1', { 'one.txt': 'one\n' })
+    commitBranch(fix, 'feat-2', { 'base.txt': L3('two') })
+    git(fix.workDir, ['checkout', 'main', '--quiet'])
+    commitBranch(fix, 'main', { 'other.txt': 'main moves\n' })
+    enterQueue(fix, 1, { enteredAt: day(1), phase: 'verifying' })
+    const prs = [verifying(1)]
+    const start = fix.headOf('feat-1')
+    assertOk(run('dequeue', { gitBareRepo: fix.bareDir, prs }, { MQ_REQUIRE_CHECKS: 'false' }))
+    const admitted = fix.headOf('feat-1')
+    assert.notEqual(admitted, start)
+    assert.equal(grantsOf(fix)['1']?.head, admitted)
+
+    commitBranch(fix, 'main', { 'base.txt': L3('main') })
+    enterQueue(fix, 2, { enteredAt: day(2), phase: 'verifying' })
+    const head2 = fix.headOf('feat-2')
+    assertOk(run('dequeue', { gitBareRepo: fix.bareDir, prs: [...prs, verifying(2)] }, { MQ_REQUIRE_CHECKS: 'false' }))
+    assert.equal(fix.headOf('feat-1'), admitted)
+    assert.equal(grantsOf(fix)['1']?.base, 'clean')
+    assert.equal(fix.headOf('feat-2'), head2)
+    assert.equal(grantsOf(fix)['2']?.base, 'conflict')
+  } finally {
+    fix.cleanup()
+  }
+})
+
+test('admission: a PR without activity for stale_after_minutes stops holding others back', () => {
+  const fix = createGitFixture()
+  try {
+    commitBranch(fix, 'feat-1', { 'base.txt': L3('one') })
+    commitBranch(fix, 'feat-2', { 'base.txt': L3('two') })
+    git(fix.workDir, ['checkout', 'feat-1', '--quiet'])
+    execFileSync('git', ['-C', fix.workDir, 'commit', '--amend', '--no-edit', '--quiet'], {
+      env: { ...process.env, GIT_COMMITTER_DATE: day(1) },
+    })
+    git(fix.workDir, ['push', '--force', 'origin', 'feat-1', '--quiet'])
+    const prs = [verifying(1), verifying(2)]
+    enterQueue(fix, 2, { enteredAt: day(2), phase: 'verifying' })
+
+    enterQueue(fix, 1, { enteredAt: day(1), phase: 'verifying' }, day(1))
+    assertOk(run('dequeue', { gitBareRepo: fix.bareDir, prs }, { MQ_REQUIRE_CHECKS: 'false' }))
+    assert.deepEqual(grantsOf(fix)['2']?.waitingFor, [])
+
+    enterQueue(fix, 1, { enteredAt: day(1), phase: 'verifying' })
+    assertOk(run('dequeue', { gitBareRepo: fix.bareDir, prs }, { MQ_REQUIRE_CHECKS: 'false' }))
+    assert.deepEqual(grantsOf(fix)['2']?.waitingFor, [1])
   } finally {
     fix.cleanup()
   }

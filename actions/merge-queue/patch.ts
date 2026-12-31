@@ -111,6 +111,10 @@ export function patchIdsOfRange(dir: string, baseRef: string, head = 'HEAD'): Pa
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: GIT_MAX_BUFFER_BYTES,
   }).trim()
+  return patchIdsBetween(dir, mergeBase, head)
+}
+
+export function patchIdsBetween(dir: string, from: string, to: string): PatchIds {
   const diff = execFileSync(
     'git',
     [
@@ -125,7 +129,8 @@ export function patchIdsOfRange(dir: string, baseRef: string, head = 'HEAD'): Pa
       'diff',
       '--no-ext-diff',
       '--no-color',
-      `${mergeBase}..${head}`,
+      from,
+      to,
     ],
     {
       encoding: 'utf-8',
