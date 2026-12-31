@@ -79,9 +79,8 @@ inputs:
     default: 'evidence/'
   stale_after_minutes:
     description: >
-      Watchdog budget in minutes since max(processing_label time, head commit
-      committedDate, and for preparing PRs the latest <!-- merge-queue:keepalive -->
-      comment time) before soft-requeueing pending checks or evicting stuck PRs.
+      Minutes without activity after which a landing PR is requeued or evicted,
+      and a PR being verified stops holding others back.
     required: false
     default: '90'
   max_check_reruns:
