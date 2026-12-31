@@ -1819,6 +1819,46 @@ test('admission: an open bug PR holds back only conflicting PRs before it is rea
   }
 })
 
+test('admission: a landed bug PR holds conflicting PRs back until its entry is gone or idle, but none that build on it', () => {
+  const fix = createGitFixture()
+  try {
+    commitBranch(fix, 'feat-1', { 'base.txt': L3('one') })
+    commitBranch(fix, 'feat-2', { 'two.txt': 'two\n' })
+    commitBranch(fix, 'feat-5', { 'base.txt': L3('five') })
+    git(fix.workDir, ['checkout', 'main', '--quiet'])
+    commitBranch(fix, 'main', { 'base.txt': L3('bug') })
+    const landed = pr(3, { state: 'MERGED', labels: [], mergeCommit: { oid: fix.headOf('main') } })
+    commitBranch(fix, 'main', { 'other.txt': 'main moves on\n' })
+    commitBranch(fix, 'feat-4', { 'base.txt': L3('knows the fix') })
+    enterQueue(fix, 5, { enteredAt: day(1), phase: 'committed' })
+    enterQueue(fix, 1, { enteredAt: day(2), phase: 'away' })
+    enterQueue(fix, 2, { enteredAt: day(3), phase: 'verifying' })
+    enterQueue(fix, 4, { enteredAt: '2025-12-31T00:00:00Z', phase: 'away' })
+    const waitingFor = (): Record<string, number[]> => {
+      const prs = [verifying(1), verifying(2), landed, verifying(4), committed(5)]
+      const res = run('dequeue', { gitBareRepo: fix.bareDir, prs }, { MQ_REQUIRE_CHECKS: 'false' })
+      assertOk(res)
+      assert.ok(!(res.scenario.mergeOps ?? []).some((op) => op.pr === 5))
+      return Object.fromEntries(Object.entries(grantsOf(fix)).map(([n, g]) => [n, g.waitingFor]))
+    }
+
+    enterQueue(fix, 3, { enteredAt: day(4), phase: 'committed', bug: true })
+    assert.deepEqual(waitingFor(), { 1: [3, 5], 2: [], 4: [], 5: [3] })
+
+    enterQueue(fix, 3, { enteredAt: day(4), phase: 'committed', bug: true }, day(4))
+    enterQueue(fix, 5, { enteredAt: day(1), phase: 'verifying' })
+    assert.deepEqual(waitingFor(), { 1: [5], 2: [], 4: [], 5: [] })
+
+    enterQueue(fix, 3, { enteredAt: day(4), phase: 'committed', bug: true })
+    assert.deepEqual(waitingFor()['5'], [3])
+    git(fix.workDir, ['push', '--quiet', 'origin', ':refs/tally/queue/mouriya-devops/example/3'])
+    assert.deepEqual(waitingFor(), { 1: [5], 2: [], 4: [], 5: [] })
+    assert.equal(grantsOf(fix)['5']?.base, 'conflict')
+  } finally {
+    fix.cleanup()
+  }
+})
+
 test('admission: a PR that is already landing gives way to a conflicting bug PR and disarms auto-merge first', () => {
   const fix = createGitFixture()
   try {

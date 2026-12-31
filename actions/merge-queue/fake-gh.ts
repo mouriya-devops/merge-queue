@@ -28,6 +28,7 @@ export interface FakeWorkflowRun {
 }
 
 export interface FakePr {
+  mergeCommit?: { oid: string } | null
   number: number
   title?: string
   labels?: Array<{ name: string }>

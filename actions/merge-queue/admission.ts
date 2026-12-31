@@ -114,6 +114,12 @@ export function decide(
   )
 }
 
+/** A landed bug PR whose coordinator still brings the issues it affects up to date. */
+export interface Settling {
+  readonly pr: number
+  readonly conflictsWith: (head: string) => boolean
+}
+
 function run(dir: string, args: readonly string[]): { status: number | null; stdout: string; stderr: string } {
   const res = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf-8', maxBuffer: GIT_MAX_BUFFER_BYTES })
   if (res.error) throw res.error
@@ -205,5 +211,18 @@ export class BranchComparer {
       ((aFits || !bFits) && this.#laid(a, this.#afterLanding(b)) === null)
     this.#pairs.set(key, result)
     return result
+  }
+}
+
+/**
+ * Compares branches with a PR that already landed as `commit`, as they stood just before it landed: the
+ * target contains its patch by now. A branch that builds on `commit` does not conflict with it.
+ */
+export function settlingOf(dir: string, pr: number, commit: string): Settling {
+  const comparer = new BranchComparer(dir, `${commit}^`)
+  return {
+    pr,
+    conflictsWith: (head) =>
+      run(dir, ['merge-base', '--is-ancestor', commit, head]).status !== 0 && comparer.clash(commit, head),
   }
 }

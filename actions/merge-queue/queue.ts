@@ -27,7 +27,9 @@ import {
   readEntries,
   readGrants,
   renderGrants,
+  type Settling,
   samePatch,
+  settlingOf,
 } from './admission.ts'
 import { errorText } from './errors.ts'
 import { paginate } from './pagination.ts'
@@ -64,6 +66,7 @@ interface PrSnapshot {
   reviewDecision?: string
   isDraft: boolean
   createdAt: string
+  mergeCommit?: { oid: string } | null
 }
 
 interface PrStatus {
@@ -460,7 +463,7 @@ function classifyRollupNode(node: RollupContextNode): EvaluatedCheck | null {
 // ---- GitHub reads & mutations ----
 
 const PR_VIEW_FIELDS =
-  'number,state,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,mergeable,mergeStateStatus,labels,autoMergeRequest,title,reviewDecision,isDraft,createdAt'
+  'number,state,baseRefName,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,mergeable,mergeStateStatus,labels,autoMergeRequest,title,reviewDecision,isDraft,createdAt,mergeCommit'
 
 function viewPr(prNumber: PrNumber): PrSnapshot {
   return ghJson<PrSnapshot>(['pr', 'view', String(prNumber), '--json', PR_VIEW_FIELDS])
@@ -1227,10 +1230,14 @@ function rebaseAdmitted(dir: string, pr: PrSnapshot, target: string): string | n
   return pr.headRefOid
 }
 
+const idleMinutesSince = (...times: readonly string[]): number =>
+  (Date.now() - Math.max(...times.map((at) => Date.parse(at)))) / 60000
+
 /**
  * Orders the queue and, whenever a coordinated PR or an open express PR could make another PR wait, compares
  * every branch again and publishes who may go on. Runs on every queue event, so a new commit on any
- * taking-part branch is compared afresh.
+ * taking-part branch is compared afresh. A landed bug PR keeps holding conflicting coordinated PRs back
+ * while its entry exists.
  */
 async function planQueue(): Promise<QueuePlan> {
   const ready = listOpenPrs(READY_LABEL)
@@ -1273,10 +1280,19 @@ async function planQueue(): Promise<QueuePlan> {
       { auth: true },
     )
     const entries = new Map<number, Entry>()
+    const settling: Settling[] = []
     for (const entry of readEntries(dir, (name) => log(`Ignoring unreadable queue entry ${name}.`))) {
       if (!known.has(entry.pr)) {
         const pr = viewPr(entry.pr)
-        if (pr.state !== 'OPEN' || pr.baseRefName !== TARGET_BRANCH) continue
+        if (pr.baseRefName !== TARGET_BRANCH) continue
+        const landedAs = pr.state === 'MERGED' ? pr.mergeCommit?.oid : undefined
+        if (landedAs !== undefined && entry.bug && idleMinutesSince(entry.updatedAt) < STALE_AFTER_MINUTES) {
+          if (!tryGit(dir, ['cat-file', '-e', landedAs]).ok) {
+            git(dir, ['fetch', '--no-tags', 'origin', `refs/heads/${TARGET_BRANCH}:${target}`], { auth: true })
+          }
+          settling.push(settlingOf(dir, pr.number, landedAs))
+        }
+        if (pr.state !== 'OPEN') continue
         known.set(pr.number, pr)
       }
       entries.set(entry.pr, entry)
@@ -1297,8 +1313,7 @@ async function planQueue(): Promise<QueuePlan> {
       const head = git(dir, ['rev-parse', 'FETCH_HEAD'])
       const snap = { ...pr, headRefOid: head }
       const own = participantOf(snap, entry)
-      const active = [entry?.updatedAt ?? own.at, git(dir, ['log', '-1', '--format=%cI', head])]
-      const idleMinutes = (Date.now() - Math.max(...active.map((at) => Date.parse(at)))) / 60000
+      const idleMinutes = idleMinutesSince(entry?.updatedAt ?? own.at, git(dir, ['log', '-1', '--format=%cI', head]))
       const lapsed = own.phase === 'verifying' && idleMinutes >= STALE_AFTER_MINUTES
       if (lapsed) log(`PR #${pr.number} shows no activity for ${Math.round(idleMinutes)}m; it keeps its number but holds nobody back.`)
       snaps.set(pr.number, snap)
@@ -1306,7 +1321,13 @@ async function planQueue(): Promise<QueuePlan> {
     }
 
     const comparer = new BranchComparer(dir, target)
-    const waits = decide(participants, (a, b) => comparer.clash(a.head, b.head))
+    const queued = decide(participants, (a, b) => comparer.clash(a.head, b.head))
+    const waits = new Map(
+      participants.map((own) => {
+        const unsettled = entries.has(own.pr) ? settling.filter((bug) => bug.conflictsWith(own.head)) : []
+        return [own.pr, [...unsettled.map((bug) => bug.pr), ...(queued.get(own.pr) ?? [])]] as const
+      }),
+    )
     const before = readGrants(dir, TARGET_BRANCH)
     const grants: Record<string, Grant> = {}
     for (const own of participants) {
