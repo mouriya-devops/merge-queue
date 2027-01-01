@@ -1935,3 +1935,23 @@ test('admission: a PR without activity for stale_after_minutes stops holding oth
   }
 })
 
+test('workflow concurrency queues all shared-group jobs with queue: max and cancel-in-progress: false', () => {
+  const workflowPath = join(root, '..', '..', '.github', 'workflows', 'merge-queue.yml')
+  const yaml = readFileSync(workflowPath, 'utf-8')
+  const jobsSection = yaml.split(/^jobs:\r?\n/m)[1]
+  assert.ok(jobsSection, 'merge-queue.yml must define a jobs section')
+
+  const jobBlocks = [...jobsSection.matchAll(/^  ([a-z0-9-]+):\r?\n([\s\S]*?)(?=^  [a-z0-9-]+:\r?\n|(?![\s\S]))/gm)]
+  const jobs = new Map(jobBlocks.map((m) => [m[1], m[2]]))
+  assert.deepEqual([...jobs.keys()], ['dequeue', 'check-completion', 'cleanup', 'watchdog'])
+
+  for (const [name, body] of jobs) {
+    const concurrencyMatch = body.match(/^    concurrency:\r?\n((?:      .*\r?\n?)*)/m)
+    assert.ok(concurrencyMatch, `job ${name} must define concurrency`)
+    const block = concurrencyMatch[1]
+    assert.match(block, /^      group: merge-queue-\$\{\{ github\.repository \}\}\r?$/m, `job ${name} group`)
+    assert.match(block, /^      cancel-in-progress: false\r?$/m, `job ${name} cancel-in-progress`)
+    assert.match(block, /^      queue: max\r?$/m, `job ${name} queue`)
+  }
+})
+

@@ -93,6 +93,7 @@ jobs:
     concurrency:
       group: merge-queue-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     runs-on: ${{ inputs.runs_on }}
     permissions:
       contents: write
@@ -148,6 +149,7 @@ jobs:
     concurrency:
       group: merge-queue-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     runs-on: ${{ inputs.runs_on }}
     permissions:
       contents: write
@@ -211,6 +213,7 @@ jobs:
     concurrency:
       group: merge-queue-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     runs-on: ${{ inputs.runs_on }}
     permissions:
       contents: write
@@ -268,6 +271,7 @@ jobs:
     concurrency:
       group: merge-queue-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     runs-on: ${{ inputs.runs_on }}
     permissions:
       contents: write
